@@ -5375,7 +5375,7 @@ static int fast_ir_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *v = getenv("MACBOX_METAL_FAST_IR");
-        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe"))) {
+        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe") || !strcmp(v, "nobounds_compute"))) {
             mode = 3;
         } else if (v && !strcmp(v, "nobounds_force")) {
             mode = 4;
@@ -5389,6 +5389,19 @@ static int fast_ir_mode(void)
         }
     }
     return mode;
+}
+
+// `nobounds_compute`: the level `nan`, and compute programs lose their per-load
+// bounds checks as with `nobounds`. Vertex, mesh and fragment programs keep them:
+// without them a title's geometry can read past a buffer's end.
+static int fast_ir_compute_nobounds(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MACBOX_METAL_FAST_IR");
+        on = v && !strcmp(v, "nobounds_compute");
+    }
+    return on;
 }
 
 static uint64_t ir_compat_flags(void)
@@ -5495,6 +5508,7 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     uint64_t flags = ir_compat_flags() | extra;
     if (is_compute) {
         flags &= ~(uint64_t)(2 | 8 | 16);
+        if (fast_ir_compute_nobounds() && !(extra & 1)) flags &= ~(uint64_t)1;
     } else if (is_fragment) {
         // Fragment shaders do not emit clip-space positions (bits 2, 16).
         flags &= ~(uint64_t)(2 | 16);
@@ -5553,6 +5567,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
     if (mode == COMPUTE_PLAIN) {
         flags &= ~(uint64_t)(2 | 8 | 16);
+        if (fast_ir_compute_nobounds() && !ir_checked(dxil, len)) flags &= ~(uint64_t)1;
         uint32_t f2u = 1;
         CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
     } else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
