@@ -22,6 +22,11 @@ To verify the spatial audio patch, run
 Wine without the patch it reports one `audio_client_timer` thread left after
 the stream is released.
 
+`tools/macos/tests/coreaudio-follow-default-reopen.sh` is a manual check of
+the output-following patch: it plays a tone and reopens its stream on the
+default endpoint every few seconds. Switch the macOS output device while it
+plays; every tone after the switch must come from the new device.
+
 ## Running a GDK Executable
 
 `tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
