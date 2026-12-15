@@ -5,20 +5,12 @@ AudioDeviceID active at stream startup, so connecting Bluetooth headphones
 or switching the macOS output device mid-session leaves playback stuck on
 the original device until restart.
 
-For render streams opened on the default output device (unless
+For render streams opened on the current macOS default output device (unless
 MACBOX_AUDIO_FOLLOW_DEFAULT=0 is set), use kAudioUnitSubType_DefaultOutput
 so CoreAudio hot-switches output devices and resamples live, and query the
 unit's active device ID for stream, latency, and volume properties. Streams
 explicitly opened on a non-default render endpoint stay pinned to their
 requested HALOutput device.
-
-The default output device is the one macOS has now, or the one this driver
-last reported to mmdevapi as the default endpoint. mmdevapi asks for it once,
-when it lists the devices, so a client that reopens its stream on "the
-default endpoint" after a switch still names the device that was the default
-at startup. A console title does that when its spatial audio stream fails
-during the switch; pinned to that device, the reopened stream played on the
-device the user had just switched away from.
 
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
 tools/macos/build-crossover-wine.sh.
@@ -34,37 +26,13 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
  
      EDataFlow flow;
      DWORD flags;
-@@ -108,6 +109,11 @@
- static const REFERENCE_TIME min_period = 50000;
- 
- static ULONG_PTR zero_bits = 0;
-+
-+/* The output device last reported to mmdevapi as the default endpoint.
-+ * mmdevapi asks once, when it lists the devices, and names that endpoint as
-+ * the default from then on, whatever macOS has moved to since. */
-+static AudioDeviceID listed_default_output = kAudioObjectUnknown;
- 
- static NTSTATUS unix_not_implemented(void *args)
- {
-@@ -344,7 +350,10 @@
-         }
-         CFRelease(info[i].name);
-         CFRelease(info[i].uid);
--        if(info[i].id == default_id) params->default_idx = i;
-+        if(info[i].id == default_id){
-+            params->default_idx = i;
-+            if(params->flow == eRender) listed_default_output = default_id;
-+        }
-     }
-     free(info);
- 
-@@ -500,7 +509,56 @@
+@@ -500,8 +501,45 @@
      return noErr;
  }
  
 -static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)
 +static BOOL follow_default_output(void)
-+{
+ {
 +    const char *env = getenv("MACBOX_AUDIO_FOLLOW_DEFAULT");
 +    return !env || strcmp(env, "0") != 0;
 +}
@@ -81,18 +49,6 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
 +    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &cur) == noErr)
 +        return cur;
 +    return kAudioObjectUnknown;
-+}
-+
-+/* Whether a render stream opened on this device is one on the default
-+ * endpoint. A client that reopens "the default" after macOS has moved to
-+ * another device still gets the endpoint that was the default when the
-+ * devices were listed, so that device counts too: pinned to it, the reopened
-+ * stream would play on the device the user has just switched away from. */
-+static BOOL is_default_output(AudioDeviceID id)
-+{
-+    if (id == kAudioObjectUnknown)
-+        return FALSE;
-+    return id == default_output_dev_id() || id == listed_default_output;
 +}
 +
 +static AudioDeviceID current_stream_dev_id(const struct coreaudio_stream *stream)
@@ -113,10 +69,11 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
 +}
 +
 +static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid, BOOL follow_default)
- {
++{
      AudioComponentInstance unit;
      AudioComponent comp;
-@@ -509,7 +567,9 @@
+     AudioComponentDescription desc;
+@@ -509,7 +547,9 @@
  
      memset(&desc, 0, sizeof(desc));
      desc.componentType = kAudioUnitType_Output;
@@ -127,7 +84,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      desc.componentManufacturer = kAudioUnitManufacturer_Apple;
  
      if(!(comp = AudioComponentFindNext(NULL, &desc))){
-@@ -545,12 +605,14 @@
+@@ -545,12 +585,14 @@
          }
      }
  
@@ -148,19 +105,19 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      }
  
      return unit;
-@@ -753,7 +815,10 @@
+@@ -753,7 +795,10 @@
      if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
          stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
  
 -    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id))){
 +    stream->follow_default = stream->flow == eRender
 +        && follow_default_output()
-+        && is_default_output(stream->dev_id);
++        && stream->dev_id == default_output_dev_id();
 +    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id, stream->follow_default))){
          params->result = AUDCLNT_E_DEVICE_INVALIDATED;
          goto end;
      }
-@@ -1129,7 +1194,7 @@
+@@ -1129,7 +1174,7 @@
      AudioComponentInstance unit;
      const AudioDeviceID dev_id = dev_id_from_device(params->device);
  
@@ -169,7 +126,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
  
      converter = NULL;
      params->result = ca_setup_audiounit(params->flow, unit, params->fmt_in, &dev_desc, &converter);
-@@ -1269,6 +1334,7 @@
+@@ -1269,6 +1314,7 @@
  {
      AudioObjectPropertyAddress addr;
      AudioStreamID *ids;
@@ -177,7 +134,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      UInt32 size;
      OSStatus sc;
      int nstreams, i;
-@@ -1277,7 +1343,8 @@
+@@ -1277,7 +1323,8 @@
      addr.mElement = 0;
      addr.mSelector = kAudioDevicePropertyStreams;
  
@@ -187,7 +144,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      if(sc != noErr){
          WARN("Unable to get size for _Streams property: %x\n", (int)sc);
          return osstatus_to_hresult(sc);
-@@ -1287,7 +1354,7 @@
+@@ -1287,7 +1334,7 @@
      if(!ids)
          return E_OUTOFMEMORY;
  
@@ -196,7 +153,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      if(sc != noErr){
          WARN("Unable to get _Streams property: %x\n", (int)sc);
          free(ids);
-@@ -1332,7 +1399,7 @@
+@@ -1332,7 +1379,7 @@
      addr.mElement = 0;
  
      size = sizeof(latency);
@@ -205,7 +162,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      if(sc != noErr){
          WARN("Couldn't get _Latency property: %x\n", (int)sc);
          os_unfair_lock_unlock(&stream->lock);
-@@ -1755,7 +1822,8 @@
+@@ -1755,7 +1802,8 @@
          kAudioObjectPropertyElementMain
      };
  
@@ -215,7 +172,7 @@ diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaud
      if (sc == noErr)
          level = 1.0f;
      else
-@@ -1766,7 +1834,7 @@
+@@ -1766,7 +1814,7 @@
  
          prop_addr.mElement = i;
  
