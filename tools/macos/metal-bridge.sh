@@ -2021,6 +2021,80 @@ static void fg_query_refresh(void)
     atomic_store_explicit(&fg_refresh_ns, ns, memory_order_relaxed);
 }
 
+// AppKit may place a shape layer above the Metal client's backing
+// layer during fullscreen transitions, obscuring presented frames.
+// Keep the client above that layer without modifying AppKit's layers,
+// and restore its original ordering when fullscreen ends.
+// Called on the main thread.
+static void keep_fullscreen_client_above_shape(
+    CALayer *client, BOOL fullscreen)
+{
+    static __weak CALayer *raised_layer;
+    static CGFloat original_z;
+    static CGFloat applied_z;
+
+    // Restore only the ordering that we own.
+    if (raised_layer &&
+        (!fullscreen || raised_layer != client ||
+         !client.superlayer)) {
+        if (raised_layer.zPosition == applied_z) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            raised_layer.zPosition = original_z;
+            [CATransaction commit];
+        }
+        raised_layer = nil;
+    }
+
+    if (!fullscreen || !client || !client.superlayer) return;
+
+    // Respect ordering changes made outside this helper.
+    if (raised_layer == client &&
+        client.zPosition != applied_z)
+        raised_layer = nil;
+
+    CGFloat base_z = raised_layer == client
+        ? original_z : client.zPosition;
+    CGFloat desired_z = base_z;
+    BOOL after_client = NO;
+
+    for (CALayer *sibling in client.superlayer.sublayers) {
+        if (sibling == client) {
+            after_client = YES;
+            continue;
+        }
+
+        if (sibling.hidden || sibling.opacity <= 0.0 ||
+            ![sibling isKindOfClass:[CAShapeLayer class]] ||
+            !CGRectIntersectsRect(client.frame, sibling.frame))
+            continue;
+
+        CGFloat z = sibling.zPosition;
+
+        if (z > base_z || (after_client && z == base_z))
+            desired_z = MAX(desired_z, z + 1.0);
+    }
+
+    if (!raised_layer && desired_z > base_z) {
+        original_z = base_z;
+        raised_layer = client;
+    }
+
+    if (raised_layer == client) {
+        if (client.zPosition != desired_z) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            client.zPosition = desired_z;
+            [CATransaction commit];
+        }
+
+        applied_z = desired_z;
+
+        if (desired_z == original_z)
+            raised_layer = nil;
+    }
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -2048,6 +2122,11 @@ static CGSize fit_layer(void)
         }
         size = layer.drawableSize;
         fg_query_refresh();
+        NSView *view = (__bridge NSView *)metal_view;
+        NSWindow *window = view.window;
+        keep_fullscreen_client_above_shape(
+            view.superview.layer,
+            window && (window.styleMask & NSWindowStyleMaskFullScreen));
     });
     return size;
 }
