@@ -74,7 +74,9 @@ cat <<'OBJC'
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOCFPlugIn.h>
+#include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/usb/IOUSBLib.h>
+#include <strings.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>

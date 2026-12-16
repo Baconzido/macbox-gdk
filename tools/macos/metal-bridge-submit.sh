@@ -4781,6 +4781,8 @@ struct rumble_gamepad_args { u64 slot, low, high, native; };
 static GCController *__weak gamepad_rumble_for[GAMEPAD_SLOTS];
 static u64 gamepad_rumble_sent[GAMEPAD_SLOTS][2];
 static double gamepad_rumble_at[GAMEPAD_SLOTS];
+static int gip_rumble_slot(u64 slot, u64 low, u64 high);
+
 static NTSTATUS rumble_gamepad(void *p)
 {
     struct rumble_gamepad_args *a = p;
@@ -4789,7 +4791,10 @@ static NTSTATUS rumble_gamepad(void *p)
     if (slot >= GAMEPAD_SLOTS) return 0;
     @autoreleasepool {
         GCController *controller = gamepad_slots[slot];
-        if (!controller) return 0;
+        if (!controller) {
+            a->native = gip_rumble_slot(slot, low, high) ? 1 : 0;
+            return 0;
+        }
         // Even a native pad without supported haptics owns its slot.
         a->native = 1;
         // Resent twice a second anyway, so a motor whose engine Core Haptics
@@ -4902,12 +4907,33 @@ static int gc_inited = 0;
 static _Atomic uint32_t gc_connected_mask;
 
 #define GIP_MAX_PADS 4
+enum { GIP_RUMBLE_PACKET = 13 };
+static const uint8_t gip_rumble_run_ticks = 150;
+static const u64 gip_rumble_refresh_ns = 1000000000ull;
+
 typedef struct {
     int connected;
     u64 buttons;
     double lt, rt, lx, ly, rx, ry;
     char name[64];
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint32_t location_id;
+    int claimed_by_gc;
+    int suppressed;
+    int rumble_dirty;
+    uint8_t rumble_strong;
+    uint8_t rumble_weak;
+    u64 rumble_sent_ns;
 } gip_pad_state_t;
+
+typedef struct {
+    int connected;
+    char name[64];
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint32_t location_id;
+} gip_gc_desc_t;
 
 typedef struct {
     int slot;
@@ -4925,10 +4951,31 @@ typedef struct {
 static os_unfair_lock gip_lock = OS_UNFAIR_LOCK_INIT;
 static gip_pad_state_t gip_pads[GIP_MAX_PADS];
 static gip_dev_t gip_devs[GIP_MAX_PADS];
+static int gip_gamepad_slots[GAMEPAD_SLOTS];
 static pthread_t gip_thread;
 static int gip_thread_started = 0;
 static _Atomic int gip_stopping = 0;
 static _Atomic(CFRunLoopRef) gip_runloop = NULL;
+static _Atomic(CFRunLoopSourceRef) gip_rumble_src = NULL;
+
+static uint8_t gip_rumble_level(u64 speed)
+{
+    if (!speed) return 0;
+    if (speed > UINT16_MAX) speed = UINT16_MAX;
+    const u64 level = (speed * 100 + UINT16_MAX / 2) / UINT16_MAX;
+    return level ? (uint8_t)level : 1;
+}
+
+static void gip_rumble_packet(uint8_t p[GIP_RUMBLE_PACKET], uint8_t seq, u64 low, u64 high)
+{
+    const uint8_t strong = gip_rumble_level(low);
+    const uint8_t weak = gip_rumble_level(high);
+    const uint8_t packet[GIP_RUMBLE_PACKET] = {
+        0x09, 0x00, seq, 0x09,
+        0x00, 0x0f, 0, 0, strong, weak, (strong || weak) ? gip_rumble_run_ticks : 0, 0, 0,
+    };
+    memcpy(p, packet, sizeof(packet));
+}
 
 static int gip_parse_input(
     const uint8_t *d, size_t n,
@@ -5008,6 +5055,148 @@ static int gip_usb_enabled(void)
     return gip_usb_enabled_cached;
 }
 
+static pthread_once_t gip_usb_rumble_once = PTHREAD_ONCE_INIT;
+static int gip_usb_rumble_cached = 1;
+
+static void gip_usb_rumble_init(void)
+{
+    const char *v = getenv("MACBOX_PAD_USB_RUMBLE");
+    gip_usb_rumble_cached =
+        (v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0)) ? 0 : 1;
+}
+
+static int gip_usb_rumble_enabled(void)
+{
+    pthread_once(&gip_usb_rumble_once, gip_usb_rumble_init);
+    return gip_usb_rumble_cached;
+}
+
+static void gip_wake_rumble(void)
+{
+    os_unfair_lock_lock(&gip_lock);
+    CFRunLoopSourceRef src = atomic_load_explicit(&gip_rumble_src, memory_order_acquire);
+    CFRunLoopRef rl = atomic_load_explicit(&gip_runloop, memory_order_acquire);
+    if (src) CFRunLoopSourceSignal(src);
+    if (rl) CFRunLoopWakeUp(rl);
+    os_unfair_lock_unlock(&gip_lock);
+}
+
+static int gip_match_gc_pad(const gip_gc_desc_t *gc, const gip_pad_state_t *pad)
+{
+    if (!gc || !gc->connected || !pad || !pad->connected) return 0;
+    if (gc->location_id != 0 && pad->location_id != 0) {
+        return gc->location_id == pad->location_id;
+    }
+    if (gc->vendor_id != 0 && gc->product_id != 0 &&
+        pad->vendor_id != 0 && pad->product_id != 0) {
+        return gc->vendor_id == pad->vendor_id && gc->product_id == pad->product_id;
+    }
+    if (gc->name[0] && pad->name[0] && strcasecmp(gc->name, pad->name) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void gip_reconcile_slots(const gip_gc_desc_t *gc_list, int gc_count)
+{
+    int gc_used[GAMEPAD_SLOTS] = {0};
+    int stop_wake = 0;
+
+    if (gc_count > GAMEPAD_SLOTS) gc_count = GAMEPAD_SLOTS;
+    if (gc_count < 0) gc_count = 0;
+
+    os_unfair_lock_lock(&gip_lock);
+
+    for (int i = 0; i < GIP_MAX_PADS; i++) {
+        int sup = (gip_pads[i].connected && gip_pads[i].claimed_by_gc) ? 1 : 0;
+        if (gip_pads[i].connected && !sup) {
+            for (int k = 0; k < gc_count; k++) {
+                if (gc_used[k]) continue;
+                if (gip_match_gc_pad(&gc_list[k], &gip_pads[i])) {
+                    sup = 1;
+                    gc_used[k] = 1;
+                    break;
+                }
+            }
+        }
+        gip_pads[i].suppressed = sup;
+        if (sup && (gip_pads[i].rumble_strong || gip_pads[i].rumble_weak)) {
+            gip_pads[i].rumble_strong = 0;
+            gip_pads[i].rumble_weak = 0;
+            gip_pads[i].rumble_dirty = 1;
+            stop_wake = 1;
+        }
+    }
+
+    int prev_slots[GAMEPAD_SLOTS];
+    memcpy(prev_slots, gip_gamepad_slots, sizeof(prev_slots));
+
+    int gip_cursor = 0;
+    for (int s = 0; s < GAMEPAD_SLOTS; s++) {
+        if (s < gc_count && gc_list[s].connected) {
+            gip_gamepad_slots[s] = 0;
+            continue;
+        }
+        int assigned = 0;
+        while (gip_cursor < GIP_MAX_PADS) {
+            int i = gip_cursor++;
+            if (gip_pads[i].connected && !gip_pads[i].suppressed) {
+                assigned = i + 1;
+                break;
+            }
+        }
+        gip_gamepad_slots[s] = assigned;
+    }
+
+    for (int s = 0; s < GAMEPAD_SLOTS; s++) {
+        int prev_gip = prev_slots[s];
+        if (prev_gip <= 0 || prev_gip > GIP_MAX_PADS) continue;
+        if (prev_gip == gip_gamepad_slots[s]) continue;
+        int still_bound = 0;
+        for (int t = 0; t < GAMEPAD_SLOTS; t++) {
+            if (gip_gamepad_slots[t] == prev_gip) {
+                still_bound = 1;
+                break;
+            }
+        }
+        if (!still_bound && (gip_pads[prev_gip - 1].rumble_strong || gip_pads[prev_gip - 1].rumble_weak)) {
+            gip_pads[prev_gip - 1].rumble_strong = 0;
+            gip_pads[prev_gip - 1].rumble_weak = 0;
+            gip_pads[prev_gip - 1].rumble_dirty = 1;
+            stop_wake = 1;
+        }
+    }
+
+    os_unfair_lock_unlock(&gip_lock);
+    if (stop_wake) gip_wake_rumble();
+}
+
+static int gip_rumble_slot(u64 slot, u64 low, u64 high)
+{
+    if (slot >= GAMEPAD_SLOTS || !gip_usb_enabled() || !gip_usb_rumble_enabled()) return 0;
+    const uint8_t strong = gip_rumble_level(low);
+    const uint8_t weak = gip_rumble_level(high);
+    const u64 now = now_ns();
+    int owned = 0, wake = 0;
+    os_unfair_lock_lock(&gip_lock);
+    int bound = gip_gamepad_slots[slot];
+    if (bound > 0 && bound <= GIP_MAX_PADS &&
+        gip_pads[bound - 1].connected && !gip_pads[bound - 1].suppressed) {
+        gip_pad_state_t *pad = &gip_pads[bound - 1];
+        owned = 1;
+        if (pad->rumble_strong != strong || pad->rumble_weak != weak ||
+            ((strong || weak) && now - pad->rumble_sent_ns >= gip_rumble_refresh_ns)) {
+            pad->rumble_strong = strong;
+            pad->rumble_weak = weak;
+            pad->rumble_dirty = 1;
+            wake = 1;
+        }
+    }
+    os_unfair_lock_unlock(&gip_lock);
+    if (wake) gip_wake_rumble();
+    return owned;
+}
+
 static int gip_cf_u16(io_registry_entry_t entry, CFStringRef key, uint16_t *out)
 {
     CFTypeRef ref = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
@@ -5017,6 +5206,22 @@ static int gip_cf_u16(io_registry_entry_t entry, CFStringRef key, uint16_t *out)
         int val = 0;
         if (CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, &val) && val >= 0 && val <= 0xFFFF) {
             *out = (uint16_t)val;
+            ok = 1;
+        }
+    }
+    CFRelease(ref);
+    return ok;
+}
+
+static int gip_cf_u32(io_registry_entry_t entry, CFStringRef key, uint32_t *out)
+{
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!ref) return 0;
+    int ok = 0;
+    if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+        uint64_t val = 0;
+        if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val)) {
+            *out = (uint32_t)val;
             ok = 1;
         }
     }
@@ -5036,12 +5241,76 @@ static void gip_cf_name(io_registry_entry_t entry, char *out, size_t out_sz)
     }
 }
 
-static void gip_close_slot(int slot)
+static int gip_hid_service_claimed_by_gc(io_service_t hid_svc)
+{
+    IOHIDDeviceRef hid = IOHIDDeviceCreate(kCFAllocatorDefault, hid_svc);
+    if (!hid) return 0;
+    int claimed = 0;
+    if ([GCController respondsToSelector:@selector(supportsHIDDevice:)]) {
+        claimed = [GCController supportsHIDDevice:hid] ? 1 : 0;
+    }
+    CFRelease(hid);
+    return claimed;
+}
+
+static int gip_usb_claimed_by_gc(io_service_t usb_svc, uint32_t location_id)
+{
+    io_iterator_t child_it = 0;
+    if (IORegistryEntryCreateIterator(usb_svc, kIOServicePlane, kIORegistryIterateRecursively, &child_it) == KERN_SUCCESS && child_it) {
+        io_service_t child;
+        while ((child = IOIteratorNext(child_it)) != 0) {
+            int claimed = IOObjectConformsTo(child, "IOHIDDevice") && gip_hid_service_claimed_by_gc(child);
+            IOObjectRelease(child);
+            if (claimed) {
+                IOObjectRelease(child_it);
+                return 1;
+            }
+        }
+        IOObjectRelease(child_it);
+    }
+    if (location_id != 0) {
+        CFMutableDictionaryRef match = IOServiceMatching("IOHIDDevice");
+        io_iterator_t hid_it = 0;
+        if (match && IOServiceGetMatchingServices(kIOMainPortDefault, match, &hid_it) == KERN_SUCCESS && hid_it) {
+            io_service_t hid_svc;
+            while ((hid_svc = IOIteratorNext(hid_it)) != 0) {
+                uint32_t hid_loc = 0;
+                int claimed = gip_cf_u32(hid_svc, CFSTR("LocationID"), &hid_loc) &&
+                              hid_loc == location_id &&
+                              gip_hid_service_claimed_by_gc(hid_svc);
+                IOObjectRelease(hid_svc);
+                if (claimed) {
+                    IOObjectRelease(hid_it);
+                    return 1;
+                }
+            }
+            IOObjectRelease(hid_it);
+        }
+    }
+    return 0;
+}
+
+static void gip_close_slot(int slot, int send_stop)
 {
     gip_dev_t *d = &gip_devs[slot];
+    int was_active = 0;
+    uint8_t seq = 0;
     os_unfair_lock_lock(&gip_lock);
+    was_active = gip_pads[slot].rumble_strong || gip_pads[slot].rumble_weak || gip_pads[slot].rumble_dirty;
     memset(&gip_pads[slot], 0, sizeof(gip_pads[slot]));
+    for (int s = 0; s < GAMEPAD_SLOTS; s++) {
+        if (gip_gamepad_slots[s] == slot + 1) gip_gamepad_slots[s] = 0;
+    }
+    if (was_active) {
+        seq = d->seq++;
+        if (!seq) seq = d->seq++;
+    }
     os_unfair_lock_unlock(&gip_lock);
+    if (send_stop && was_active && d->iface && d->out_pipe) {
+        uint8_t stop_pkt[GIP_RUMBLE_PACKET];
+        gip_rumble_packet(stop_pkt, seq, 0, 0);
+        (*d->iface)->WritePipe(d->iface, d->out_pipe, stop_pkt, sizeof(stop_pkt));
+    }
     if (d->ev_src) {
         CFRunLoopRemoveSource(CFRunLoopGetCurrent(), d->ev_src, kCFRunLoopDefaultMode);
         CFRelease(d->ev_src);
@@ -5079,7 +5348,7 @@ static void gip_on_read(void *refcon, IOReturn result, void *arg0)
     gip_dev_t *d = (gip_dev_t *)refcon;
     d->reading = 0;
     if (atomic_load_explicit(&gip_stopping, memory_order_acquire) || result != kIOReturnSuccess) {
-        gip_close_slot(d->slot);
+        gip_close_slot(d->slot, 0);
         return;
     }
     UInt32 n = (UInt32)(uintptr_t)arg0;
@@ -5111,11 +5380,12 @@ static void gip_on_read(void *refcon, IOReturn result, void *arg0)
     if ((*d->iface)->ReadPipeAsync(d->iface, d->in_pipe, d->buf, sizeof(d->buf), gip_on_read, d) == kIOReturnSuccess) {
         d->reading = 1;
     } else {
-        gip_close_slot(d->slot);
+        gip_close_slot(d->slot, 0);
     }
 }
 
-static int gip_open_slot(int slot, io_service_t svc, uint64_t entry_id, const char *name)
+static int gip_open_slot(int slot, io_service_t svc, uint64_t entry_id,
+                         uint16_t vid, uint16_t pid, uint32_t location_id, const char *name)
 {
     IOCFPlugInInterface **plugin = NULL;
     IOUSBDeviceInterface300 **dev = NULL;
@@ -5227,6 +5497,9 @@ static int gip_open_slot(int slot, io_service_t svc, uint64_t entry_id, const ch
     os_unfair_lock_lock(&gip_lock);
     memset(&gip_pads[slot], 0, sizeof(gip_pads[slot]));
     gip_pads[slot].connected = 1;
+    gip_pads[slot].vendor_id = vid;
+    gip_pads[slot].product_id = pid;
+    gip_pads[slot].location_id = location_id;
     snprintf(gip_pads[slot].name, sizeof(gip_pads[slot].name), "%s", name);
     os_unfair_lock_unlock(&gip_lock);
 
@@ -5235,55 +5508,112 @@ static int gip_open_slot(int slot, io_service_t svc, uint64_t entry_id, const ch
         d->reading = 1;
         return 1;
     }
-    gip_close_slot(slot);
+    gip_close_slot(slot, 1);
     return 0;
 }
 
 static void gip_scan(void)
 {
-    io_iterator_t it = 0;
-    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
-    if (!match) return;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS || !it) {
-        if (it) IOObjectRelease(it);
-        return;
-    }
-    io_service_t svc;
-    while ((svc = IOIteratorNext(it)) != 0) {
-        uint16_t vid = 0, cls = 0, sub = 0, proto = 0;
-        int is_gip = gip_cf_u16(svc, CFSTR("idVendor"), &vid) && vid != 0x045E &&
-                     gip_cf_u16(svc, CFSTR("bDeviceClass"), &cls) && cls == 0xFF &&
-                     gip_cf_u16(svc, CFSTR("bDeviceSubClass"), &sub) && sub == 0x47 &&
-                     gip_cf_u16(svc, CFSTR("bDeviceProtocol"), &proto) && proto == 0xD0;
-        if (is_gip) {
-            uint64_t entry_id = 0;
-            IORegistryEntryGetRegistryEntryID(svc, &entry_id);
-            int already = 0, free_slot = -1;
-            for (int i = 0; i < GIP_MAX_PADS; i++) {
-                if (gip_devs[i].iface && gip_devs[i].entry_id == entry_id) {
-                    already = 1;
-                    break;
+    @autoreleasepool {
+        io_iterator_t it = 0;
+        CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+        if (!match) return;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS || !it) {
+            if (it) IOObjectRelease(it);
+            return;
+        }
+        io_service_t svc;
+        while ((svc = IOIteratorNext(it)) != 0) {
+            uint16_t vid = 0, pid = 0, cls = 0, sub = 0, proto = 0;
+            uint32_t location_id = 0;
+            int is_gip = gip_cf_u16(svc, CFSTR("idVendor"), &vid) && vid != 0x045E &&
+                         gip_cf_u16(svc, CFSTR("bDeviceClass"), &cls) && cls == 0xFF &&
+                         gip_cf_u16(svc, CFSTR("bDeviceSubClass"), &sub) && sub == 0x47 &&
+                         gip_cf_u16(svc, CFSTR("bDeviceProtocol"), &proto) && proto == 0xD0;
+            if (is_gip) {
+                gip_cf_u16(svc, CFSTR("idProduct"), &pid);
+                gip_cf_u32(svc, CFSTR("locationID"), &location_id);
+                uint64_t entry_id = 0;
+                IORegistryEntryGetRegistryEntryID(svc, &entry_id);
+                int claimed_gc = gip_usb_claimed_by_gc(svc, location_id);
+                int already = -1, free_slot = -1;
+                for (int i = 0; i < GIP_MAX_PADS; i++) {
+                    if (gip_devs[i].iface && gip_devs[i].entry_id == entry_id) {
+                        already = i;
+                        break;
+                    }
+                    if (!gip_devs[i].iface && free_slot < 0) {
+                        free_slot = i;
+                    }
                 }
-                if (!gip_devs[i].iface && free_slot < 0) {
-                    free_slot = i;
+                if (claimed_gc) {
+                    if (already >= 0) gip_close_slot(already, 1);
+                } else if (already < 0 && free_slot >= 0) {
+                    char name[64];
+                    gip_cf_name(svc, name, sizeof(name));
+                    gip_open_slot(free_slot, svc, entry_id, vid, pid, location_id, name);
                 }
             }
-            if (!already && free_slot >= 0) {
-                char name[64];
-                gip_cf_name(svc, name, sizeof(name));
-                gip_open_slot(free_slot, svc, entry_id, name);
+            IOObjectRelease(svc);
+        }
+        IOObjectRelease(it);
+    }
+}
+
+static void gip_flush_rumble(void)
+{
+    for (int i = 0; i < GIP_MAX_PADS; i++) {
+        uint8_t pkt[GIP_RUMBLE_PACKET];
+        int send = 0;
+        u64 now = now_ns();
+        IOUSBInterfaceInterface300 **iface = NULL;
+        UInt8 out_pipe = 0;
+        os_unfair_lock_lock(&gip_lock);
+        if (gip_pads[i].connected && gip_devs[i].iface && gip_devs[i].out_pipe) {
+            int active = gip_pads[i].rumble_strong || gip_pads[i].rumble_weak;
+            if (gip_pads[i].rumble_dirty ||
+                (active && now - gip_pads[i].rumble_sent_ns >= gip_rumble_refresh_ns)) {
+                uint8_t seq = gip_devs[i].seq++;
+                if (!seq) seq = gip_devs[i].seq++;
+                const uint8_t packet[GIP_RUMBLE_PACKET] = {
+                    0x09, 0x00, seq, 0x09,
+                    0x00, 0x0f, 0, 0,
+                    gip_pads[i].rumble_strong, gip_pads[i].rumble_weak,
+                    active ? gip_rumble_run_ticks : 0, 0, 0,
+                };
+                memcpy(pkt, packet, sizeof(pkt));
+                gip_pads[i].rumble_dirty = 0;
+                gip_pads[i].rumble_sent_ns = now;
+                iface = gip_devs[i].iface;
+                out_pipe = gip_devs[i].out_pipe;
+                send = 1;
             }
         }
-        IOObjectRelease(svc);
+        os_unfair_lock_unlock(&gip_lock);
+        if (send) {
+            (*iface)->WritePipe(iface, out_pipe, pkt, sizeof(pkt));
+        }
     }
-    IOObjectRelease(it);
+}
+
+static void gip_rumble_perform(void *info)
+{
+    (void)info;
+    gip_flush_rumble();
 }
 
 static void *gip_thread_main(void *arg)
 {
     (void)arg;
     CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRunLoopSourceContext rctx = {0};
+    rctx.perform = gip_rumble_perform;
+    CFRunLoopSourceRef rsrc = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &rctx);
     os_unfair_lock_lock(&gip_lock);
+    if (rsrc) {
+        CFRunLoopAddSource(rl, rsrc, kCFRunLoopDefaultMode);
+        atomic_store_explicit(&gip_rumble_src, rsrc, memory_order_release);
+    }
     atomic_store_explicit(&gip_runloop, rl, memory_order_release);
     os_unfair_lock_unlock(&gip_lock);
     u64 last_scan_ns = 0;
@@ -5294,7 +5624,7 @@ static void *gip_thread_main(void *arg)
         }
         u64 now = now_ns();
         u64 interval_ns = open_count == 0 ? 1000000000ull : 2000000000ull;
-        if (open_count < GIP_MAX_PADS && (last_scan_ns == 0 || now - last_scan_ns >= interval_ns)) {
+        if (last_scan_ns == 0 || now - last_scan_ns >= interval_ns) {
             gip_scan();
             last_scan_ns = now;
             open_count = 0;
@@ -5303,18 +5633,25 @@ static void *gip_thread_main(void *arg)
             }
         }
         if (atomic_load_explicit(&gip_stopping, memory_order_acquire)) break;
+        gip_flush_rumble();
+        if (atomic_load_explicit(&gip_stopping, memory_order_acquire)) break;
         if (open_count == 0) {
             usleep(250000);
         } else {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
         }
     }
-    for (int i = 0; i < GIP_MAX_PADS; i++) {
-        if (gip_devs[i].iface || gip_devs[i].dev) gip_close_slot(i);
-    }
     os_unfair_lock_lock(&gip_lock);
+    atomic_store_explicit(&gip_rumble_src, NULL, memory_order_release);
     atomic_store_explicit(&gip_runloop, NULL, memory_order_release);
     os_unfair_lock_unlock(&gip_lock);
+    if (rsrc) {
+        CFRunLoopRemoveSource(rl, rsrc, kCFRunLoopDefaultMode);
+        CFRelease(rsrc);
+    }
+    for (int i = 0; i < GIP_MAX_PADS; i++) {
+        if (gip_devs[i].iface || gip_devs[i].dev) gip_close_slot(i, 1);
+    }
     return NULL;
 }
 
@@ -5365,13 +5702,28 @@ static NTSTATUS poll_gamepad(void *p)
             }
         }
         NSArray<GCController *> *list = [GCController controllers];
-        u64 idx = 0;
-        GCController *matched = nil;
-        NSString *matched_name = nil;
+        GCController *gc_objs[GAMEPAD_SLOTS] = {nil};
+        gip_gc_desc_t gc_list[GAMEPAD_SLOTS];
+        memset(gc_list, 0, sizeof(gc_list));
+        int gc_count = 0;
         for (GCController *ctrl in list) {
             GCExtendedGamepad *gp = ctrl.extendedGamepad;
             if (!gp) continue;
-            if (idx++ != a->slot) continue;
+            if (gc_count >= GAMEPAD_SLOTS) break;
+            gc_objs[gc_count] = ctrl;
+            gc_list[gc_count].connected = 1;
+            NSString *cname = ctrl.vendorName ?: ctrl.productCategory ?: @"controller";
+            snprintf(gc_list[gc_count].name, sizeof(gc_list[gc_count].name), "%s", cname.UTF8String ?: "");
+            gc_count++;
+        }
+        if (gip_usb_enabled()) {
+            gip_reconcile_slots(gc_list, gc_count);
+        }
+        GCController *matched = nil;
+        NSString *matched_name = nil;
+        if (a->slot < (u64)gc_count) {
+            GCController *ctrl = gc_objs[a->slot];
+            GCExtendedGamepad *gp = ctrl.extendedGamepad;
             matched = ctrl;
             matched_name = ctrl.vendorName ?: ctrl.productCategory ?: @"controller";
             u64 b = 0;
@@ -5402,38 +5754,38 @@ static NTSTATUS poll_gamepad(void *p)
             a->rx = (double)gp.rightThumbstick.xAxis.value;
             a->ry = (double)gp.rightThumbstick.yAxis.value;
             a->connected = 1;
-            break;
-        }
-        if (!a->connected && a->slot >= idx && gip_usb_enabled()) {
-            u64 target = a->slot - idx;
-            u64 seen = 0;
+        } else if (a->slot < GAMEPAD_SLOTS && gip_usb_enabled()) {
             os_unfair_lock_lock(&gip_lock);
-            for (int i = 0; i < GIP_MAX_PADS; i++) {
-                if (!gip_pads[i].connected) continue;
-                if (seen++ != target) continue;
-                a->buttons = gip_pads[i].buttons;
-                a->lt = gip_pads[i].lt;
-                a->rt = gip_pads[i].rt;
-                a->lx = gip_pads[i].lx;
-                a->ly = gip_pads[i].ly;
-                a->rx = gip_pads[i].rx;
-                a->ry = gip_pads[i].ry;
+            int bound = gip_gamepad_slots[a->slot];
+            if (bound > 0 && bound <= GIP_MAX_PADS &&
+                gip_pads[bound - 1].connected && !gip_pads[bound - 1].suppressed) {
+                const gip_pad_state_t *pad = &gip_pads[bound - 1];
+                a->buttons = pad->buttons;
+                a->lt = pad->lt;
+                a->rt = pad->rt;
+                a->lx = pad->lx;
+                a->ly = pad->ly;
+                a->rx = pad->rx;
+                a->ry = pad->ry;
                 a->connected = 1;
-                matched_name = [NSString stringWithUTF8String:gip_pads[i].name] ?: @"USB Xbox GIP controller";
-                break;
+                matched_name = [NSString stringWithUTF8String:pad->name] ?: @"USB Xbox GIP controller";
             }
             os_unfair_lock_unlock(&gip_lock);
         }
-        const u64 slot = a->slot;
-        if (slot < GAMEPAD_SLOTS && gamepad_slots[slot] != matched) {
-            if (gamepad_slots[slot]) {
-                dispatch_async(gamepad_haptics_queue(), ^{
-                    stop_gamepad_motor(&gamepad_motors[slot][0]);
-                    stop_gamepad_motor(&gamepad_motors[slot][1]);
-                });
+        for (u64 s = 0; s < GAMEPAD_SLOTS; s++) {
+            GCController *slot_ctrl = (s < (u64)gc_count) ? gc_objs[s] : nil;
+            if (gamepad_slots[s] != slot_ctrl) {
+                if (gamepad_slots[s]) {
+                    const u64 stop_slot = s;
+                    dispatch_async(gamepad_haptics_queue(), ^{
+                        stop_gamepad_motor(&gamepad_motors[stop_slot][0]);
+                        stop_gamepad_motor(&gamepad_motors[stop_slot][1]);
+                    });
+                }
+                gamepad_slots[s] = slot_ctrl;
             }
-            gamepad_slots[slot] = matched;
         }
+        (void)matched;
         if (a->slot < 32) {
             uint32_t bit = 1u << (uint32_t)a->slot;
             uint32_t prev = atomic_load_explicit(&gc_connected_mask, memory_order_relaxed);
