@@ -37,19 +37,22 @@ static u64 direct_render_end(const u64 *w, u64 words, u64 at)
     return words;
 }
 
-// A whole clear of the exact same sole color attachment kills the first
-// store. No intervening commands, partial clears, alias guesses, or changes
-// to depth/stencil. A possible separate encoder before that clear is a veto.
-static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 words,
-                                           u64 first_body, u64 prepass_limit)
+// A whole clear of the exact same sole attachment kills the first store.
+// Slots 0 and 40 are color 0 and depth; stencil is never considered.
+// No intervening commands, partial clears, alias guesses, or pre-clear work.
+static int adjacent_clear_kills_store(const u64 *o, const u64 *w, u64 words,
+                                     u64 first_body, u64 prepass_limit, unsigned slot)
 {
-    if (!o[0] || o[1] || o[2] > 2 || o[40] || o[44] || o[50] > 1 || o[51] > 1) return 0;
+    if (slot != 0 && slot != 40) return 0;
+    unsigned other = 40 - slot;
+    if (!o[slot] || o[slot + 1] || o[slot + 2] > 2 || o[other] || o[44]
+        || o[50] > 1 || o[51] > 1) return 0;
     u64 end = direct_render_end(w, words, first_body);
     if (words - end < 55) return 0;
     u64 next = end + 1;
     if (next >= prepass_limit || w[next] != (K_PASS | (53ull << 16))) return 0;
     const u64 *n = w + next + 1;
-    if (n[0] != o[0] || n[1] || n[2] != 1 || n[40] || n[44]
+    if (n[slot] != o[slot] || n[slot + 1] || n[slot + 2] != 1 || n[other] || n[44]
         || memcmp(o + 48, n + 48, 4 * sizeof(u64))) return 0;
     for (int i = 1; i < 8; i++)
         if (o[5 * i] || n[5 * i]) return 0;
@@ -58,6 +61,12 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
     if (next_end == words) return 0;
     // Do not reason about an empty clear folded forward into a third pass.
     return next_end != next_body || next_end + 1 == words || (w[next_end + 1] & 0xffff) != K_PASS;
+}
+
+static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 words,
+                                           u64 first_body, u64 prepass_limit)
+{
+    return adjacent_clear_kills_store(o, w, words, first_body, prepass_limit, 0);
 }
 
 // 7: encodes one stream into one command buffer and commits it. `serial`
@@ -1696,9 +1705,9 @@ static NTSTATUS submit(void *p)
                 // If a next-pass clamp could hoist GPU reads ahead of its
                 // clear, do not drop the store. A scanned region has already
                 // emitted its clamps before this encoder.
+                u64 prepass_limit = clamped_at && scratch ? render_scan_end : a->words;
                 int drop_color_store = opt_cb_stores
-                    && adjacent_clear_kills_color_store(o, w, a->words, at + len,
-                                                       clamped_at && scratch ? render_scan_end : a->words);
+                    && adjacent_clear_kills_color_store(o, w, a->words, at + len, prepass_limit);
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -1734,6 +1743,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
+                    // Limit the optimization to a whole, unlayered depth-only
+                    // target. Keep packed depth/stencil formats unchanged.
+                    if (opt_cb_stores && da.texture.textureType == MTLTextureType2D
+                        && da.texture.pixelFormat == MTLPixelFormatDepth32Float
+                        && da.texture.sampleCount == 1 && o[48] == da.texture.width
+                        && o[49] == da.texture.height
+                        && adjacent_clear_kills_store(o, w, a->words, at + len, prepass_limit, 40))
+                        da.storeAction = MTLStoreActionDontCare;
                     double cd = as_float(dp[3]);
                     if (da.loadAction == MTLLoadActionClear
                         && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
