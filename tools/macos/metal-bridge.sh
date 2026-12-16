@@ -2447,7 +2447,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, fg_guard_pipeline, overlay_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -2469,6 +2469,24 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "inline float3 guard_color(float3 m, float3 a, float3 b) {\n"
+    "    float3 center = (a + b) * 0.5f;\n"
+    "    float3 luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float change = dot(abs(a - b), luma);\n"
+    "    float error = dot(m - center, luma);\n"
+    "    float agree = 1.0f - smoothstep(0.065f, 0.21f, change);\n"
+    "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
+    "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
+    "    return mix(m, center, agree * reject * (1.0f - highlight));\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 m = mid.sample(s, v.uv).rgb;\n"
+    "    float3 a = prev.sample(s, v.uv).rgb;\n"
+    "    float3 b = curr.sample(s, v.uv).rgb;\n"
+    "    return float4(guard_color(m, a, b), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -3095,6 +3113,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Reject inconsistent interpolated outlier colors (trailing/ghosting behind
+    // fast-moving objects) in the existing present pass (opt-out: MACBOX_METALFX_FG_GUARD=0).
+    const char *fg_guard_env = getenv("MACBOX_METALFX_FG_GUARD");
+    if (!(fg_guard_env && (!strcmp(fg_guard_env, "0") || !strcasecmp(fg_guard_env, "off") || !strcasecmp(fg_guard_env, "false")))) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        fprintf(stderr, "macbox_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -4160,6 +4187,7 @@ static int async_present_enabled(void)
 
 struct ap_job {
     id<MTLTexture> out_c;
+    id<MTLTexture> prev_c;
     id<MTLTexture> cur_c;
     id<MTLTexture> ov_c;
     id<MTLTexture> pov_c;
@@ -4221,6 +4249,7 @@ static void *ap_worker_main(void *unused)
         while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
         job = ap_pending;
         ap_pending.out_c = nil;
+        ap_pending.prev_c = nil;
         ap_pending.cur_c = nil;
         ap_pending.ov_c = nil;
         ap_pending.pov_c = nil;
@@ -4235,6 +4264,7 @@ static void *ap_worker_main(void *unused)
             if (gpu_dead()) {
                 if (job.done_val > 0) bump_shared_event(ap_done_ev, job.done_val);
                 job.out_c = nil;
+                job.prev_c = nil;
                 job.cur_c = nil;
                 job.ov_c = nil;
                 job.pov_c = nil;
@@ -4270,8 +4300,15 @@ static void *ap_worker_main(void *unused)
                     [ienc setViewport:ivp];
                     [ienc setScissorRect:isc];
                 }
-                [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:job.out_c atIndex:0];
+                if (job.prev_c && fg_guard_pipeline) {
+                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                    [ienc setFragmentTexture:job.out_c atIndex:0];
+                    [ienc setFragmentTexture:job.prev_c atIndex:1];
+                    [ienc setFragmentTexture:job.cur_c atIndex:2];
+                } else {
+                    [ienc setRenderPipelineState:job.pipe];
+                    [ienc setFragmentTexture:job.out_c atIndex:0];
+                }
                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (job.ov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -4366,6 +4403,7 @@ static void *ap_worker_main(void *unused)
                 [cb_nop commit];
             }
             job.out_c = nil;
+            job.prev_c = nil;
             job.cur_c = nil;
             job.ov_c = nil;
             job.pov_c = nil;
@@ -4636,7 +4674,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -4717,6 +4756,7 @@ static NTSTATUS present(void *p)
 
                                 struct ap_job job;
                                 job.out_c = shown_c;
+                                job.prev_c = (!cur_kind && !reset_fg && fg_guard_pipeline) ? old_prev : nil;
                                 job.cur_c = fin_c ? fin_c : cur_c;
                                 job.ov_c = ov_c;
                                 job.pov_c = pov_c;
@@ -4931,7 +4971,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -4983,8 +5024,15 @@ static NTSTATUS present(void *p)
                                     [ienc setViewport:ivp];
                                     [ienc setScissorRect:isc];
                                 }
-                                [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:shown_c atIndex:0];
+                                if (!cur_kind && !reset_fg && fg_guard_pipeline && fg_prev_color && cur_c) {
+                                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                                    [ienc setFragmentTexture:shown_c atIndex:0];
+                                    [ienc setFragmentTexture:fg_prev_color atIndex:1];
+                                    [ienc setFragmentTexture:cur_c atIndex:2];
+                                } else {
+                                    [ienc setRenderPipelineState:pipeline];
+                                    [ienc setFragmentTexture:shown_c atIndex:0];
+                                }
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
