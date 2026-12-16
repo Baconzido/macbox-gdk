@@ -6973,3 +6973,49 @@ fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
     m.release(wrap.handle);
     drop(section);
 }
+
+/// The system repaints a resized window's own surface, which hides the Metal
+/// view put over it, and does not resize that view: the picture was gone
+/// until the title ended.
+#[test]
+fn a_resized_and_repainted_window_still_shows_the_layer() {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{BLACKNESS, GdiFlush, GetDC, PatBlt, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+    let Some(m) = bridge("a_resized_and_repainted_window_still_shows_the_layer") else {
+        return;
+    };
+    let layer = |hwnd: HWND| {
+        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128], shown: 0 };
+        // SAFETY: the entry's struct.
+        unsafe { m.bridge.call(Call::Layer, &mut args) };
+        args
+    };
+    let hwnd = crate::host::window(480, 270).expect("a window");
+    // The window reaches the screen on its own thread.
+    let made = (0..40).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        Some(layer(hwnd)).filter(|a| a.ok == 1 && a.shown == 1)
+    });
+    let made = made.expect("a new window shows its layer");
+    for (width, height) in [(960, 640), (560, 400)] {
+        let mut client = RECT::default();
+        // SAFETY: our window, whose thread reads its messages.
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            GetClientRect(hwnd, &mut client).unwrap();
+            let dc = GetDC(Some(hwnd));
+            let _ = PatBlt(dc, 0, 0, client.right, client.bottom, BLACKNESS);
+            ReleaseDC(Some(hwnd), dc);
+            let _ = GdiFlush();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let now = layer(hwnd);
+        assert_eq!(now.shown, 1, "{width}x{height}: repainting the window hid the layer");
+        // The client area in the display's pixels, at whatever scale.
+        let scale = now.width as f64 / f64::from(client.right);
+        assert!((1.0 - now.height as f64 / f64::from(client.bottom) / scale).abs() < 0.01, "{width}x{height}: {}x{} drawn for a client area of {client:?}", now.width, now.height);
+        let grew = now.width > made.width;
+        assert_eq!(grew, f64::from(client.right) > 480.0, "the layer kept its first size");
+    }
+}

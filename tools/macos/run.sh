@@ -337,28 +337,14 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-# Enable macOS Game Mode for the duration of this run (opt-out: MACBOX_GAME_MODE=0)
-# when `gamepolicyctl` is available and the user's policy is currently `automatic`,
-# restoring `auto` cleanly when the last session exits.
-GAMEPOLICYCTL=""
-GAME_MODE_SET=0
-if [ "${MACBOX_GAME_MODE:-1}" != 0 ]; then
-    for cand in \
-        "$(command -v gamepolicyctl 2>/dev/null || true)" \
-        /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl \
-        /Library/Developer/CommandLineTools/usr/bin/gamepolicyctl
-    do
-        if [ -n "$cand" ] && [ -x "$cand" ]; then
-            GAMEPOLICYCTL="$cand"
-            break
-        fi
-    done
-    if [ -n "$GAMEPOLICYCTL" ] \
-        && "$GAMEPOLICYCTL" game-mode status 2>/dev/null | grep -qi 'policy is currently automatic'; then
-        if "$GAMEPOLICYCTL" game-mode set on >/dev/null 2>&1; then
-            GAME_MODE_SET=1
-        fi
-    fi
+# macOS turns Game Mode on by itself while a game is in front and covers the
+# display: Wine's wine.app declares itself one (build-wine-arm64.sh), so run
+# the title with MACBOX_FULLSCREEN=1 or use the window's full-screen button.
+# Nothing is forced here, as a forced policy is system-wide and outlives a
+# crash. Only say so when a policy set earlier keeps macOS from deciding.
+if game_mode=$(xcrun gamepolicyctl game-mode status 2> /dev/null) \
+    && ! printf '%s\n' "$game_mode" | grep -qi 'policy is currently automatic'; then
+    echo "Game Mode is not automatic on this Mac; to let macOS decide: xcrun gamepolicyctl game-mode set auto" >&2
 fi
 
 # Wine keeps its server and the prefix's service processes (winedevice.exe)
@@ -394,9 +380,6 @@ end_prefix() {
         kill -0 "${session##*/}" 2> /dev/null && return 0
         rm -f "$session"
     done
-    if [ "$GAME_MODE_SET" = 1 ] && [ -n "$GAMEPOLICYCTL" ]; then
-        "$GAMEPOLICYCTL" game-mode set auto >/dev/null 2>&1 || true
-    fi
     [ -x "$WINESERVER" ] || return 0
     "$WINESERVER" -k 2> /dev/null || true
     # Wait up to 10 s for the server to be gone.

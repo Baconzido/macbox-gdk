@@ -100,7 +100,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 40
+#define ABI 41
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2401,8 +2401,49 @@ static void install_mouse_monitor_main(void)
     }];
 }
 
+// Keeps the layer's client view on screen. winemac sizes and shows a client
+// view only for the graphics APIs it implements itself: whenever the window's
+// own surface is painted (each resize, for one) it hides this view and
+// forgets it, and the title's frames then went to a view nobody could see.
+@interface MacboxClientViewKeeper : NSObject
+@end
+@implementation MacboxClientViewKeeper
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context
+{
+    (void)path; (void)change; (void)context;
+    NSView *view = object;
+    if (view.hidden) view.hidden = NO;
+}
+@end
+
+static void fill_superview(NSView *view)
+{
+    NSView *parent = view.superview;
+    if (parent && !NSEqualRects(view.frame, parent.bounds)) view.frame = parent.bounds;
+}
+
+// On the main thread, once, for the view the layer was put on.
+static void keep_client_view(NSView *view)
+{
+    static MacboxClientViewKeeper *keeper;
+    static NSView *kept;
+    if (keeper) return;
+    keeper = [MacboxClientViewKeeper new];
+    kept = view; // observed for the life of the process, so never freed
+    // The window's content view does not resize what is in it (winemac turns
+    // that off), so follow its size; `fit_layer` then follows the layer's.
+    [NSNotificationCenter.defaultCenter addObserverForName:NSViewFrameDidChangeNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(NSNotification *note) {
+        if (note.object == kept.superview) fill_superview(kept);
+    }];
+    fill_superview(kept);
+    [kept addObserver:keeper forKeyPath:@"hidden" options:NSKeyValueObservingOptionInitial context:NULL];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+struct layer_args { u64 hwnd, ok, width, height; char err[128]; u64 shown; };
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
@@ -2432,6 +2473,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                keep_client_view((__bridge NSView *)view);
                 install_mouse_monitor_main();
             });
             app_nap_suppress(0);
@@ -2439,6 +2481,12 @@ static NTSTATUS make_layer(void *p)
         CGSize size = fit_layer();
         a->width = size.width;
         a->height = size.height;
+        __block BOOL shown = NO;
+        macdrv->on_main_thread(^{
+            NSView *view = (__bridge NSView *)metal_view;
+            shown = view.window != nil && !view.hiddenOrHasHiddenAncestor;
+        });
+        a->shown = shown;
         a->ok = 1;
     }
     return 0;
