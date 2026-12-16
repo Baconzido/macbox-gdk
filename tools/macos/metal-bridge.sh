@@ -5394,13 +5394,15 @@ static int fast_ir_mode(void)
 // `nobounds_compute`: the level `nan`, and compute programs lose their per-load
 // bounds checks as with `nobounds`. Vertex, mesh and fragment programs keep them:
 // without them a title's geometry can read past a buffer's end.
+// Read once: the compiler workers call it concurrently.
 static int fast_ir_compute_nobounds(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *v = getenv("MACBOX_METAL_FAST_IR");
         on = v && !strcmp(v, "nobounds_compute");
-    }
+    });
     return on;
 }
 
@@ -5494,6 +5496,27 @@ enum {
     FRAGMENT_PLAIN = 5,
 };
 
+// The converter's compatibility flags for a program taken as `mode`: `base` is
+// ir_compat_flags(), `checked` is ir_checked() (1: its bounds checks stay), and
+// `compute_nobounds` is fast_ir_compute_nobounds(). configure() converts with
+// these flags and ir_cache_key() hashes them, so a key always names IR made
+// with the flags it was computed from (tools/macos/tests/metal-ir-stage-flags.sh).
+static uint64_t ir_stage_flags(uint64_t base, uint64_t checked, int mode, int compute_nobounds)
+{
+    uint64_t flags = base | checked;
+    if (mode == COMPUTE_PLAIN) {
+        flags &= ~(uint64_t)(2 | 8 | 16);
+        if (compute_nobounds && !checked) flags &= ~(uint64_t)1;
+    } else if (mode == FRAGMENT_PLAIN) {
+        // Fragment shaders do not emit clip-space positions (bits 2, 16).
+        flags &= ~(uint64_t)(2 | 16);
+    } else if (mode == VERTEX_PLAIN) {
+        // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
+        flags &= ~(uint64_t)8;
+    }
+    return flags;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, per-shader FP64 emulation, and family workarounds
 // for the highest GPU family supported by the device (up to Apple 10).
@@ -5505,17 +5528,7 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     int is_compute = (mode == COMPUTE_PLAIN);
     int is_vertex = (mode == VERTEX_PLAIN);
     int is_fragment = (mode == FRAGMENT_PLAIN);
-    uint64_t flags = ir_compat_flags() | extra;
-    if (is_compute) {
-        flags &= ~(uint64_t)(2 | 8 | 16);
-        if (fast_ir_compute_nobounds() && !(extra & 1)) flags &= ~(uint64_t)1;
-    } else if (is_fragment) {
-        // Fragment shaders do not emit clip-space positions (bits 2, 16).
-        flags &= ~(uint64_t)(2 | 16);
-    } else if (is_vertex) {
-        // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
-        flags &= ~(uint64_t)8;
-    }
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), extra, mode, fast_ir_compute_nobounds());
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -5564,14 +5577,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
+    uint64_t flags = ir_stage_flags(ir_compat_flags(), ir_checked(dxil, len), mode, fast_ir_compute_nobounds());
     if (mode == COMPUTE_PLAIN) {
-        flags &= ~(uint64_t)(2 | 8 | 16);
-        if (fast_ir_compute_nobounds() && !ir_checked(dxil, len)) flags &= ~(uint64_t)1;
         uint32_t f2u = 1;
         CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
-    } else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
-    else if (mode == VERTEX_PLAIN) flags &= ~(uint64_t)8;
+    }
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
