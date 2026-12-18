@@ -17,6 +17,11 @@ trap 'rm -rf "$tmp"' EXIT
 test "$(grep -c 'fg_guard_should_apply(' "$bridge")" = 3
 grep -Fq '[cb1 encodeSignalEvent:ap_cb1_ev value:job.done_val];' "$bridge"
 grep -Fq '[cb2 encodeWaitForEvent:ap_cb1_ev value:job.done_val];' "$bridge"
+grep -Fq 'id<MTLCommandBuffer> cb1 = (d_interp && d_real && ap_queue) ? [ap_queue commandBuffer] : nil;' "$bridge"
+grep -Fq 'id<MTLCommandBuffer> cb2 = cb1 ? [ap_queue commandBuffer] : nil;' "$bridge"
+grep -Fq 'prev_done = ap_taken_done;' "$bridge"
+grep -Fq 'id<MTLCommandBuffer> cb_nop = cb1 ? cb1 : [ap_queue commandBuffer];' "$bridge"
+grep -Fq 'ap_retire_when_ready(prev_done, job.ready_val, prev_done, job.done_val, job.done_val);' "$bridge"
 grep -Fq 'if (fg_curr_done > slot_wait_val) slot_wait_val = fg_curr_done;' "$bridge"
 grep -Fq 'if (fg_curr_done > 0 && ap_done_ev)' "$bridge"
 grep -Fq 'if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && fg_prev_done > 0 && ap_done_ev != nil, 0))' "$bridge"
@@ -28,6 +33,7 @@ grep -Fq 'if (fg_guard_env_on(getenv("MACBOX_METALFX_FG_GUARD")))' "$bridge"
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <math.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -711,6 +717,204 @@ int main(void)
         assert(ctx2.executed >= 1);
         read_center_rgb(repl_interp, rgb);
         assert_rgb_near(rgb, 0.40f, 0.40f, 0.40f, 0.02f, "nonblocking_replace_clamped");
+
+        // 7. Allocation-failure paths in ap_worker_main (cb1 == nil and cb2 == nil)
+        //    with a delayed earlier live reader on ap_queue. Verifies:
+        //    - Neither cb1 nor cb2 is half-submitted when its partner fails to allocate.
+        //    - A CPU-side retirement fallback (when cb_nop is also nil) waits for the
+        //      earlier live reader (prev_done) via MTLSharedEventListener and never
+        //      bumps ap_cb1_ev / ap_done_ev early.
+        //    - Works across non-contiguous done_val gaps from ap_enqueue replacement.
+        {
+            static os_unfair_lock fail_ev_lock = OS_UNFAIR_LOCK_INIT;
+            void (^bump_ev)(id<MTLSharedEvent>, u64) = ^(id<MTLSharedEvent> ev, u64 target) {
+                if (!ev || target == 0) return;
+                os_unfair_lock_lock(&fail_ev_lock);
+                if (ev.signaledValue < target) ev.signaledValue = target;
+                os_unfair_lock_unlock(&fail_ev_lock);
+            };
+            dispatch_queue_t ev_q = dispatch_queue_create("macbox.test.ap.ev", DISPATCH_QUEUE_SERIAL);
+            assert(ev_q != nil);
+            MTLSharedEventListener *ev_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ev_q];
+            assert(ev_listener != nil);
+
+            __block void (^retire_when_ready)(id<MTLSharedEvent>, id<MTLSharedEvent>, id<MTLSharedEvent>,
+                                              u64, u64, u64, u64, u64);
+            __weak __block void (^weak_retire)(id<MTLSharedEvent>, id<MTLSharedEvent>, id<MTLSharedEvent>,
+                                               u64, u64, u64, u64, u64);
+            retire_when_ready = ^(id<MTLSharedEvent> ready_ev, id<MTLSharedEvent> cb1_ev, id<MTLSharedEvent> done_ev,
+                                  u64 prev_done, u64 ready_val, u64 cb1_wait, u64 bump_cb1, u64 bump_done) {
+                void (^self_blk)(id<MTLSharedEvent>, id<MTLSharedEvent>, id<MTLSharedEvent>,
+                                 u64, u64, u64, u64, u64) = weak_retire;
+                if (bump_cb1 == 0 && bump_done == 0) return;
+                if (ready_val > 0 && ready_ev && ready_ev.signaledValue < ready_val) {
+                    [ready_ev notifyListener:ev_listener atValue:ready_val
+                                       block:^(id<MTLSharedEvent> ev, uint64_t val) {
+                        (void)ev; (void)val;
+                        self_blk(ready_ev, cb1_ev, done_ev, prev_done, 0, cb1_wait, bump_cb1, bump_done);
+                    }];
+                    return;
+                }
+                if (cb1_wait > 0 && cb1_ev && cb1_ev.signaledValue < cb1_wait) {
+                    [cb1_ev notifyListener:ev_listener atValue:cb1_wait
+                                     block:^(id<MTLSharedEvent> ev, uint64_t val) {
+                        (void)ev; (void)val;
+                        self_blk(ready_ev, cb1_ev, done_ev, prev_done, 0, 0, bump_cb1, bump_done);
+                    }];
+                    return;
+                }
+                if (prev_done > 0 && done_ev && done_ev.signaledValue < prev_done) {
+                    [done_ev notifyListener:ev_listener atValue:prev_done
+                                      block:^(id<MTLSharedEvent> ev, uint64_t val) {
+                        (void)ev; (void)val;
+                        self_blk(ready_ev, cb1_ev, done_ev, 0, 0, 0, bump_cb1, bump_done);
+                    }];
+                    return;
+                }
+                if (bump_cb1 > 0) bump_ev(cb1_ev, bump_cb1);
+                if (bump_done > 0) bump_ev(done_ev, bump_done);
+            };
+            weak_retire = retire_when_ready;
+
+            // Cases:
+            //   0: cb1 == nil, cb_nop == nil (CPU-side retirement via listener)
+            //   1: cb1 == nil, cb_nop != nil (GPU nop fallback waiting on prev_done)
+            //   2: cb1 != nil, cb2 == nil (reuses cb1 as cb_nop waiting on prev_done)
+            //   3: cb1 == nil, cb_nop == nil with skipped-job done_val gap (1 -> 3, prev_done=1)
+            for (int mode = 0; mode < 4; mode++) {
+                id<MTLCommandQueue> aq = [dev newCommandQueue];
+                id<MTLSharedEvent> ready_ev = [dev newSharedEvent];
+                id<MTLSharedEvent> cb1_ev = [dev newSharedEvent];
+                id<MTLSharedEvent> done_ev = [dev newSharedEvent];
+                id<MTLSharedEvent> gate_ev = [dev newSharedEvent];
+                assert(aq && ready_ev && cb1_ev && done_ev && gate_ev);
+
+                id<MTLTexture> b0 = make_private_tex(dev, W, H);
+                id<MTLTexture> b1 = make_private_tex(dev, W, H);
+                id<MTLTexture> out0 = make_private_tex(dev, W, H);
+                id<MTLTexture> dst0_i = make_shared_tex(dev, W, H);
+                id<MTLTexture> dst0_r = make_shared_tex(dev, W, H);
+                id<MTLTexture> dst1_i = make_shared_tex(dev, W, H);
+                {
+                    id<MTLCommandBuffer> init_cb = [q commandBuffer];
+                    encode_fill_private(init_cb, b0, 0.40f, 0.40f, 0.40f);
+                    encode_fill_private(init_cb, b1, 0.40f, 0.40f, 0.40f);
+                    encode_fill_private(init_cb, out0, 0.90f, 0.10f, 0.10f);
+                    encode_fill_private(init_cb, dst1_i, 0.25f, 0.75f, 0.25f);
+                    [init_cb encodeSignalEvent:ready_ev value:1];
+                    [init_cb encodeSignalEvent:ready_ev value:2];
+                    [init_cb commit];
+                    [init_cb waitUntilCompleted];
+                }
+
+                // Earlier live reader (done_val = 1): blocked on GPU gate_ev >= 1.
+                __block _Atomic int f0_done = 0;
+                id<MTLCommandBuffer> f0_cb1 = [aq commandBuffer];
+                id<MTLCommandBuffer> f0_cb2 = [aq commandBuffer];
+                assert(f0_cb1 && f0_cb2);
+                [f0_cb1 encodeWaitForEvent:ready_ev value:1];
+                [f0_cb1 encodeWaitForEvent:gate_ev value:1];
+                {
+                    MTLRenderPassDescriptor *ip = [MTLRenderPassDescriptor renderPassDescriptor];
+                    ip.colorAttachments[0].texture = dst0_i;
+                    ip.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    ip.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> ienc = [f0_cb1 renderCommandEncoderWithDescriptor:ip];
+                    [ienc setRenderPipelineState:guard_pipe];
+                    [ienc setFragmentTexture:out0 atIndex:0];
+                    [ienc setFragmentTexture:b0 atIndex:1];
+                    [ienc setFragmentTexture:b1 atIndex:2];
+                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [ienc endEncoding];
+                }
+                [f0_cb1 encodeSignalEvent:cb1_ev value:1];
+                [f0_cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    atomic_store_explicit(&f0_done, 1, memory_order_release);
+                }];
+                [f0_cb1 commit];
+
+                [f0_cb2 encodeWaitForEvent:ready_ev value:1];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = dst0_r;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> renc = [f0_cb2 renderCommandEncoderWithDescriptor:rp];
+                    [renc setRenderPipelineState:present_pipe];
+                    [renc setFragmentTexture:b1 atIndex:0];
+                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [renc endEncoding];
+                }
+                [f0_cb2 encodeWaitForEvent:cb1_ev value:1];
+                [f0_cb2 encodeSignalEvent:done_ev value:1];
+                [f0_cb2 commit];
+
+                // Downstream producer overwrite of b0 waiting on done_ev >= 1,
+                // plus a second producer waiter on done_ev >= fail_done_val.
+                u64 prev_done = 1;
+                u64 fail_done_val = (mode == 3) ? 3 : 2;
+                __block _Atomic int overwrite_done = 0;
+                id<MTLCommandBuffer> cb_overwrite = [q commandBuffer];
+                [cb_overwrite encodeWaitForEvent:done_ev value:prev_done];
+                encode_fill_private(cb_overwrite, b0, 1.0f, 0.0f, 0.0f);
+                [cb_overwrite addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    atomic_store_explicit(&overwrite_done, 1, memory_order_release);
+                }];
+                [cb_overwrite commit];
+
+                id<MTLCommandBuffer> cb_wait_next = [q commandBuffer];
+                [cb_wait_next encodeWaitForEvent:done_ev value:fail_done_val];
+                [cb_wait_next commit];
+
+                // Simulate ap_worker_main handling the next job under allocation failure.
+                id<MTLCommandBuffer> cb1 = (mode == 2) ? [aq commandBuffer] : nil;
+                id<MTLCommandBuffer> cb2 = nil;
+                assert(!(cb1 && cb2));
+                id<MTLCommandBuffer> cb_nop = cb1 ? cb1 : ((mode == 1) ? [aq commandBuffer] : nil);
+                if (cb_nop) {
+                    [cb_nop encodeWaitForEvent:ready_ev value:2];
+                    if (prev_done > 0) {
+                        [cb_nop encodeWaitForEvent:cb1_ev value:prev_done];
+                        [cb_nop encodeWaitForEvent:done_ev value:prev_done];
+                    }
+                    [cb_nop encodeSignalEvent:cb1_ev value:fail_done_val];
+                    [cb_nop encodeSignalEvent:done_ev value:fail_done_val];
+                    [cb_nop commit];
+                } else {
+                    retire_when_ready(ready_ev, cb1_ev, done_ev, prev_done, 2, prev_done, fail_done_val, fail_done_val);
+                }
+
+                // While gate_ev == 0, earlier live reader is still active: neither event
+                // nor the downstream overwrite may advance early.
+                usleep(35 * 1000);
+                assert(atomic_load_explicit(&f0_done, memory_order_acquire) == 0);
+                assert(atomic_load_explicit(&overwrite_done, memory_order_acquire) == 0);
+                assert(cb1_ev.signaledValue == 0);
+                assert(done_ev.signaledValue == 0);
+
+                // Release the earlier live reader and verify clean completion with intact b0.
+                gate_ev.signaledValue = 1;
+                [f0_cb1 waitUntilCompleted];
+                [f0_cb2 waitUntilCompleted];
+                [cb_overwrite waitUntilCompleted];
+                [cb_wait_next waitUntilCompleted];
+                assert(f0_cb1.status == MTLCommandBufferStatusCompleted);
+                assert(f0_cb2.status == MTLCommandBufferStatusCompleted);
+                assert(cb_overwrite.status == MTLCommandBufferStatusCompleted);
+                assert(cb_wait_next.status == MTLCommandBufferStatusCompleted);
+                assert(cb1_ev.signaledValue >= fail_done_val);
+                assert(done_ev.signaledValue >= fail_done_val);
+
+                // Earlier reader must have observed intact b0 (0.40), clamping red ghost to 0.40.
+                read_center_rgb(dst0_i, rgb);
+                assert_rgb_near(rgb, 0.40f, 0.40f, 0.40f, 0.02f, "alloc_fail_earlier_reader_intact");
+                // Failed frame's dst1_i must remain untouched (green 0.25, 0.75, 0.25).
+                read_center_rgb(dst1_i, rgb);
+                assert_rgb_near(rgb, 0.25f, 0.75f, 0.25f, 0.02f, "alloc_fail_no_half_submit");
+            }
+        }
     }
     return 0;
 }

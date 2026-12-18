@@ -4214,6 +4214,7 @@ static id<MTLCommandQueue> ap_queue;
 static id<MTLSharedEvent> ap_ready_ev;
 static id<MTLSharedEvent> ap_cb1_ev;
 static id<MTLSharedEvent> ap_done_ev;
+static MTLSharedEventListener *ap_ev_listener;
 static u64 ap_ready_seq;
 static u64 ap_done_seq;
 static u64 ap_slot_done_val[2];
@@ -4251,6 +4252,46 @@ static void pcore_promote_thread_once(void)
     }
 }
 
+// Advance ap_cb1_ev / ap_done_ev only after all prerequisite GPU events have
+// reached their floor, so a CPU-side bump on allocation or command-buffer
+// failure never retires an earlier live reader or in-flight producer write.
+static void ap_retire_when_ready(u64 prev_done, u64 ready_val, u64 cb1_wait,
+                                 u64 bump_cb1, u64 bump_done)
+{
+    if (bump_cb1 == 0 && bump_done == 0) return;
+    if (!ap_ev_listener) {
+        if (bump_cb1 > 0) bump_shared_event(ap_cb1_ev, bump_cb1);
+        if (bump_done > 0) bump_shared_event(ap_done_ev, bump_done);
+        return;
+    }
+    if (ready_val > 0 && ap_ready_ev && ap_ready_ev.signaledValue < ready_val) {
+        [ap_ready_ev notifyListener:ap_ev_listener atValue:ready_val
+                              block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(prev_done, 0, cb1_wait, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (cb1_wait > 0 && ap_cb1_ev && ap_cb1_ev.signaledValue < cb1_wait) {
+        [ap_cb1_ev notifyListener:ap_ev_listener atValue:cb1_wait
+                            block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(prev_done, 0, 0, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (prev_done > 0 && ap_done_ev && ap_done_ev.signaledValue < prev_done) {
+        [ap_done_ev notifyListener:ap_ev_listener atValue:prev_done
+                             block:^(id<MTLSharedEvent> ev, uint64_t val) {
+            (void)ev; (void)val;
+            ap_retire_when_ready(0, 0, 0, bump_cb1, bump_done);
+        }];
+        return;
+    }
+    if (bump_cb1 > 0) bump_shared_event(ap_cb1_ev, bump_cb1);
+    if (bump_done > 0) bump_shared_event(ap_done_ev, bump_done);
+}
+
 static void *ap_worker_main(void *unused)
 {
     (void)unused;
@@ -4258,6 +4299,7 @@ static void *ap_worker_main(void *unused)
     pcore_promote_thread_once();
     for (;;) {
         struct ap_job job;
+        u64 prev_done = 0;
         pthread_mutex_lock(&ap_lock);
         while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
         job = ap_pending;
@@ -4268,6 +4310,7 @@ static void *ap_worker_main(void *unused)
         ap_pending.pov_c = nil;
         ap_pending.pipe = nil;
         ap_has_job = 0;
+        prev_done = ap_taken_done;
         if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
         ap_working = 1;
         pthread_cond_broadcast(&ap_cv);
@@ -4293,7 +4336,11 @@ static void *ap_worker_main(void *unused)
             }
             id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
             id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
-            if (d_interp && d_real && ap_queue) {
+            // Allocate both command buffers before encoding or committing either one
+            // so a nil cb1 or cb2 never leaves an orphaned waiter or half-submitted pair.
+            id<MTLCommandBuffer> cb1 = (d_interp && d_real && ap_queue) ? [ap_queue commandBuffer] : nil;
+            id<MTLCommandBuffer> cb2 = cb1 ? [ap_queue commandBuffer] : nil;
+            if (cb1 && cb2) {
                 // 1) Interpolated frame
                 id<MTLTexture> itarget = d_interp.texture;
                 MTLViewport ivp;
@@ -4309,7 +4356,6 @@ static void *ap_worker_main(void *unused)
                 } else {
                     ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 }
-                id<MTLCommandBuffer> cb1 = [ap_queue commandBuffer];
                 [cb1 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 id<MTLRenderCommandEncoder> ienc = [cb1 renderCommandEncoderWithDescriptor:ipass];
                 if (iletterboxed) {
@@ -4349,9 +4395,11 @@ static void *ap_worker_main(void *unused)
                 // (including job.prev_c / job.out_c) before cb2 advances ap_done_ev.
                 [cb1 encodeSignalEvent:ap_cb1_ev value:job.done_val];
                 u64 cb1_done_v = job.done_val;
+                u64 cb1_prev_v = prev_done;
+                u64 cb1_ready_v = job.ready_val;
                 [cb1 addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_cb1_ev, cb1_done_v);
+                        ap_retire_when_ready(cb1_prev_v, cb1_ready_v, cb1_prev_v, cb1_done_v, 0);
                     }
                 }];
                 track_drawable_gpu(cb1);
@@ -4374,7 +4422,6 @@ static void *ap_worker_main(void *unused)
                 } else {
                     rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 }
-                id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
                 [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
                 if (rletterboxed) {
@@ -4406,9 +4453,11 @@ static void *ap_worker_main(void *unused)
                 [cb2 encodeWaitForEvent:ap_cb1_ev value:job.done_val];
                 [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
                 u64 done_v = job.done_val;
+                u64 prev_v = prev_done;
+                u64 ready_v = job.ready_val;
                 [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
+                        ap_retire_when_ready(prev_v, ready_v, done_v, 0, done_v);
                     }
                 }];
                 track_drawable_gpu(cb2);
@@ -4416,19 +4465,29 @@ static void *ap_worker_main(void *unused)
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
                 [cb2 commit];
             } else if (ap_queue) {
-                // Always advance ap_cb1_ev and ap_done_ev so ring-slot waits on `queue` never stall.
-                id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
-                [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                [cb_nop encodeSignalEvent:ap_cb1_ev value:job.done_val];
-                [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_cb1_ev, done_v);
-                        bump_shared_event(ap_done_ev, done_v);
+                // Reuse cb1 if only cb2 failed, else try a single nop command buffer.
+                // Never retire an earlier live reader (`prev_done`) ahead of completion.
+                id<MTLCommandBuffer> cb_nop = cb1 ? cb1 : [ap_queue commandBuffer];
+                if (cb_nop) {
+                    [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
+                    if (prev_done > 0) {
+                        [cb_nop encodeWaitForEvent:ap_cb1_ev value:prev_done];
+                        [cb_nop encodeWaitForEvent:ap_done_ev value:prev_done];
                     }
-                }];
-                [cb_nop commit];
+                    [cb_nop encodeSignalEvent:ap_cb1_ev value:job.done_val];
+                    [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
+                    u64 done_v = job.done_val;
+                    u64 prev_v = prev_done;
+                    u64 ready_v = job.ready_val;
+                    [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusError) {
+                            ap_retire_when_ready(prev_v, ready_v, prev_v, done_v, done_v);
+                        }
+                    }];
+                    [cb_nop commit];
+                } else {
+                    ap_retire_when_ready(prev_done, job.ready_val, prev_done, job.done_val, job.done_val);
+                }
             }
             job.out_c = nil;
             job.prev_c = nil;
@@ -4453,7 +4512,11 @@ static int ap_ensure_started(void)
     if (!ap_ready_ev) ap_ready_ev = [device newSharedEvent];
     if (!ap_cb1_ev) ap_cb1_ev = [device newSharedEvent];
     if (!ap_done_ev) ap_done_ev = [device newSharedEvent];
-    if (!ap_queue || !ap_ready_ev || !ap_cb1_ev || !ap_done_ev) return 0;
+    if (!ap_ev_listener) {
+        dispatch_queue_t q = dispatch_queue_create("macbox.ap.ev", DISPATCH_QUEUE_SERIAL);
+        if (q) ap_ev_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+    }
+    if (!ap_queue || !ap_ready_ev || !ap_cb1_ev || !ap_done_ev || !ap_ev_listener) return 0;
     pthread_mutex_lock(&ap_lock);
     if (!ap_started) {
         pthread_t th;
