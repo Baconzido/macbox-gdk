@@ -58,7 +58,8 @@ Memory & Textures:
 
 GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
-  --fast-ir <nobounds|nan|0|1|2|3>        Metal IR converter fast mode (default: nobounds)
+  --fast-ir <nobounds|nobounds_compute|nan|0|1|2|3>
+                                  Metal IR converter fast mode (default: nobounds)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
   --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
