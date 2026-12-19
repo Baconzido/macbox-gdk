@@ -915,7 +915,7 @@ impl MetalPipeline {
         // those whose pixel shader reads non-provoking vertex values too).
         // Rectangle lists with input layouts run as plain vertex pipelines and
         // expand rectangles into triangles at submission (`primitive::expand_rects`).
-        let geometry = if inputs.is_empty() && g.topology.0 == RECTANGLES {
+        let geometry = if rect_list(g, &inputs) {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
             }
@@ -1012,6 +1012,12 @@ impl MetalPipeline {
             rect_gs: std::sync::OnceLock::new(),
         }))
     }
+}
+
+/// A rectangle list without an input layout: drawn through the geometry
+/// program that adds each rectangle's fourth corner.
+fn rect_list(g: &GraphicsState, inputs: &[VertexInput]) -> bool {
+    inputs.is_empty() && g.topology.0 == RECTANGLES
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
@@ -1143,6 +1149,162 @@ mod tests {
         assert_eq!(slots, 1);
         assert_eq!(inputs[0].offset, 0);
         assert_eq!(inputs[1].offset, 4);
+    }
+
+    /// A subobject as a pipeline stream holds it: its kind, then its data.
+    #[repr(C, align(8))]
+    struct Sub<T>(u32, T);
+
+    fn read<T>(g: &mut GraphicsState, kind: u32, data: T) {
+        let sub = Sub(kind, data);
+        // SAFETY: a whole subobject of `kind`.
+        unsafe { g.read(kind, std::ptr::from_ref(&sub).cast()) };
+    }
+
+    /// One colour target (RGBA8), depth (D32S8), triangles, no input layout.
+    fn base_state() -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        g.depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(20);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g
+    }
+
+    /// The render key of a title pipeline with `g` and made-up programs.
+    fn key_of(g: &GraphicsState) -> [u8; 32] {
+        let (targets, ..) = graphics(g).expect("a state Metal takes");
+        let (inputs, ..) = vertex_inputs(&g.inputs).expect("an input layout Metal takes");
+        let first = if rect_list(g, &inputs) {
+            crate::metal::Program::Geometry { vertex: b"vertex", geometry: b"geometry" }
+        } else {
+            crate::metal::Program::Vertex(b"vertex")
+        };
+        crate::metal::render_key(first, Some(b"pixel"), &targets, &inputs)
+    }
+
+    /// What Metal sets per draw or keeps in a depth-stencil state of its
+    /// own (or does not have) is not part of the render pipeline.
+    #[test]
+    fn state_metal_sets_per_draw_leaves_the_render_key_alone() {
+        let base = key_of(&base_state());
+        let same: [(&str, fn(&mut GraphicsState)); 18] = [
+            ("depth test", |g| g.depth.DepthEnable = false.into()),
+            ("depth compare", |g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS),
+            ("depth write", |g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO),
+            ("stencil test", |g| g.depth.StencilEnable = true.into()),
+            ("stencil masks", |g| {
+                g.depth.StencilReadMask = 0x0f;
+                g.depth.StencilWriteMask = 0xf0;
+            }),
+            ("stencil ops", |g| {
+                g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+                g.depth.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+            }),
+            ("cull", |g| g.rasterizer.CullMode = D3D12_CULL_MODE_FRONT),
+            ("winding", |g| g.rasterizer.FrontCounterClockwise = true.into()),
+            ("fill", |g| g.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME),
+            ("depth bias", |g| g.rasterizer.DepthBias = 4),
+            ("slope bias", |g| g.rasterizer.SlopeScaledDepthBias = 1.5),
+            ("bias clamp", |g| g.rasterizer.DepthBiasClamp = 0.25),
+            ("depth clip", |g| g.rasterizer.DepthClipEnable = false.into()),
+            ("conservative", |g| {
+                g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+            }),
+            ("sample mask", |g| g.sample_mask = 1),
+            ("strip cut", |g| read(g, 13, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF.0)),
+            ("depth bounds", |g| {
+                read(g, 21, D3D12_DEPTH_STENCIL_DESC1 { DepthBoundsTestEnable: true.into(), ..Default::default() });
+            }),
+            ("quads drawn as triangles", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(QUADS)),
+        ];
+        for (what, change) in same {
+            let mut g = base_state();
+            change(&mut g);
+            assert!(g.describe() != base_state().describe(), "{what}: a title pipeline of its own");
+            assert_eq!(key_of(&g), base, "{what}: the same render pipeline");
+        }
+    }
+
+    /// What the render pipeline is compiled from changes its key.
+    #[test]
+    fn what_metal_compiles_changes_the_render_key() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let base = key_of(&base_state());
+        let other: [(&str, fn(&mut GraphicsState)); 13] = [
+            ("target format", |g| g.targets.RTFormats[0] = DXGI_FORMAT(10)),
+            ("target count", |g| {
+                g.targets.NumRenderTargets = 2;
+                g.targets.RTFormats[1] = DXGI_FORMAT(28);
+            }),
+            ("blending", |g| g.blend.RenderTarget[0].BlendEnable = true.into()),
+            ("blend factor", |g| {
+                g.blend.RenderTarget[0].BlendEnable = true.into();
+                g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            }),
+            ("blend operation", |g| {
+                g.blend.RenderTarget[0].BlendEnable = true.into();
+                g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX;
+            }),
+            ("write mask", |g| g.blend.RenderTarget[0].RenderTargetWriteMask = 1),
+            ("blend of a second target", |g| {
+                g.targets.NumRenderTargets = 2;
+                g.targets.RTFormats[1] = DXGI_FORMAT(28);
+                g.blend.IndependentBlendEnable = true.into();
+                g.blend.RenderTarget[1].RenderTargetWriteMask = 0;
+            }),
+            ("alpha to coverage", |g| g.blend.AlphaToCoverageEnable = true.into()),
+            ("depth format", |g| g.depth_format = DXGI_FORMAT(40)),
+            ("no depth", |g| g.depth_format = DXGI_FORMAT(0)),
+            ("samples", |g| g.samples.Count = 4),
+            ("lines", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+            ("rectangles (a geometry program)", |g| g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES)),
+        ];
+        for (what, change) in other {
+            let mut g = base_state();
+            change(&mut g);
+            assert!(key_of(&g) != base, "{what}: another render pipeline");
+        }
+        // An input layout, and an element of it.
+        let name = c"TEXCOORD";
+        let element = |format: i32, offset: u32| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+            Format: DXGI_FORMAT(format),
+            AlignedByteOffset: offset,
+            ..Default::default()
+        };
+        let with = |e: D3D12_INPUT_ELEMENT_DESC| {
+            let mut g = base_state();
+            let layout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &e, NumElements: 1 };
+            read(&mut g, 12, layout);
+            key_of(&g)
+        };
+        let float2 = with(element(16, 0));
+        assert!(float2 != base, "an input layout");
+        assert!(with(element(2, 0)) != float2, "an element's format");
+        assert!(with(element(16, 8)) != float2, "an element's offset");
+        // The programs themselves.
+        let (targets, ..) = graphics(&base_state()).unwrap();
+        let key = |vs: &[u8], ps: Option<&[u8]>| {
+            crate::metal::render_key(crate::metal::Program::Vertex(vs), ps, &targets, &[])
+        };
+        assert_eq!(key(b"vertex", Some(b"pixel")), base);
+        assert!(key(b"vertex2", Some(b"pixel")) != base, "another vertex program");
+        assert!(key(b"vertex", Some(b"pixel2")) != base, "another pixel program");
+        assert!(key(b"vertex", None) != base, "no pixel program");
+        let mesh = crate::metal::render_key(crate::metal::Program::Mesh(b"vertex"), Some(b"pixel"), &targets, &[]);
+        assert!(mesh != base, "a mesh program of the same bytes");
+    }
+
+    /// Blending a target of an integer format is off on Metal, whatever the
+    /// title asks: the same render pipeline.
+    #[test]
+    fn blending_an_integer_target_is_the_same_render_pipeline() {
+        let mut g = base_state();
+        g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(30);
+        let off = key_of(&g);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_eq!(key_of(&g), off);
     }
 
     /// The render pipeline a rectangle list is drawn with, made on its
