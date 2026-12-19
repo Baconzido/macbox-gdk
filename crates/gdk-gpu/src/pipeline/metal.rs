@@ -225,8 +225,12 @@ pub(crate) struct MetalPipeline {
     pub(crate) writes_buf_uavs: bool,
     /// True if any stage in this pipeline writes raw title memory.
     pub(crate) writes_title_memory: bool,
-    /// The compute or render pipeline.
+    /// The compute or render pipeline (a render pipeline's is
+    /// `render`'s, which owns it).
     pub(crate) handle: Handle,
+    /// A render pipeline as the bridge made it, with its lazy
+    /// rectangle-list variant; `None` for compute.
+    render: Option<Arc<SharedRender>>,
     /// A compute program's or a mesh program's thread-group size.
     pub(crate) threads: [u64; 3],
     /// The depth-stencil state (0: none, for compute).
@@ -248,45 +252,40 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+}
+
+/// A render pipeline as the bridge made it, owned by the title pipelines
+/// that draw with it: released (once no list names it) when the last of
+/// them goes.
+pub(crate) struct SharedRender {
+    handle: Handle,
+    /// A mesh or geometry program's thread-group sizes.
+    threads: [u64; 3],
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
-struct RectGsSource {
-    vs_dxil: Vec<u8>,
-    vs_container: Vec<u8>,
-    ps_container: Option<Vec<u8>>,
-    targets: RenderTargets,
-    /// When the last lazy build was attempted (compile failures are retried
-    /// at most once a second, never negative-cached: they can be transient
-    /// compiler-service interruptions, unlike translation failures).
-    last_try: Option<std::time::Instant>,
-}
-
-impl MetalPipeline {
-    /// Releases Metal handles immediately instead of deferring through `bury()`.
-    /// Only safe when the pipeline was never referenced by any command buffer
-    /// (e.g., offline prebuild).
-    pub(crate) fn release_now(mut self) {
-        if let Some(m) = crate::metal::metal_if_loaded() {
-            for h in owned_handles(self.handle, self.depth, &self.rect_gs) {
-                m.release(h);
-            }
+impl SharedRender {
+    fn new(handle: Handle, threads: [u64; 3], rect_gs_src: Option<Box<RectGsSource>>) -> SharedRender {
+        SharedRender {
+            handle,
+            threads,
+            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
+            rect_gs: std::sync::OnceLock::new(),
         }
-        self.handle = 0;
-        self.depth = 0;
-        self.rect_gs = std::sync::OnceLock::new();
     }
 
-    /// Returns the Metal handle and geometry sizes for drawing this pipeline
-    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
-    /// was created as a no-input-layout `TRIANGLE` PSO.
-    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
-        if let Some(s) = self.geometry {
-            return Some((self.handle, s));
-        }
+    /// Its pipeline and the rectangle-list pipeline made on its first such
+    /// draw ([`MetalPipeline::rect_geometry`]), those there are.
+    fn owned(&self) -> Vec<Handle> {
+        let rect = self.rect_gs.get().copied().flatten().map(|(h, _)| h);
+        [Some(self.handle), rect].into_iter().flatten().filter(|&h| h != 0).collect()
+    }
+
+    /// The lazy rectangle-list variant ([`MetalPipeline::rect_geometry`]).
+    fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
         if let Some(cached) = self.rect_gs.get() {
             return *cached;
         }
@@ -324,14 +323,66 @@ impl MetalPipeline {
             )
             .ok()
         });
-        let Some(p) = built else {
-            return None;
-        };
+        let p = built?;
         MADE[3].fetch_add(1, Ordering::Relaxed);
         let done = Some((p.handle, p.threads));
         let _ = self.rect_gs.set(done);
         *guard = None;
         self.rect_gs.get().copied().flatten()
+    }
+}
+
+impl Drop for SharedRender {
+    // Lists recorded or running may still use it (command buffers keep no
+    // references): released frames on (`metal::memory::bury`).
+    fn drop(&mut self) {
+        for h in self.owned() {
+            crate::metal::memory::bury(h);
+        }
+    }
+}
+
+struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
+    /// When the last lazy build was attempted (compile failures are retried
+    /// at most once a second, never negative-cached: they can be transient
+    /// compiler-service interruptions, unlike translation failures).
+    last_try: Option<std::time::Instant>,
+}
+
+impl MetalPipeline {
+    /// Releases Metal handles immediately instead of deferring through `bury()`.
+    /// Only safe when the pipeline was never referenced by any command buffer
+    /// (e.g., offline prebuild).
+    pub(crate) fn release_now(mut self) {
+        if let Some(m) = crate::metal::metal_if_loaded() {
+            // The render pipeline only if no other title pipeline holds it.
+            let render = self.render.take().and_then(|r| Arc::try_unwrap(r).ok());
+            let owned = render.as_ref().map(SharedRender::owned).unwrap_or_default();
+            let compute = if self.render.is_none() && self.compute { self.handle } else { 0 };
+            for h in owned.into_iter().chain([compute, self.depth]).filter(|&h| h != 0) {
+                m.release(h);
+            }
+            if let Some(mut r) = render {
+                r.handle = 0;
+                r.rect_gs = std::sync::OnceLock::new();
+            }
+        }
+        self.handle = 0;
+        self.depth = 0;
+    }
+
+    /// Returns the Metal handle and geometry sizes for drawing this pipeline
+    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
+    /// was created as a no-input-layout `TRIANGLE` PSO.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        self.render.as_ref()?.rect_geometry()
     }
 }
 
@@ -387,24 +438,16 @@ fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput
 
 impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
-    // references): released frames on (`metal::memory::bury`).
+    // references): released frames on (`metal::memory::bury`). A render
+    // pipeline goes with the last title pipeline that holds it.
     fn drop(&mut self) {
-        for h in owned_handles(self.handle, self.depth, &self.rect_gs) {
-            crate::metal::memory::bury(h);
+        let compute = if self.render.is_none() { self.handle } else { 0 };
+        for h in [compute, self.depth] {
+            if h != 0 {
+                crate::metal::memory::bury(h);
+            }
         }
     }
-}
-
-/// The Metal objects a pipeline owns: its pipeline, its depth-stencil
-/// state and the rectangle-list render pipeline made on its first such
-/// draw ([`MetalPipeline::rect_geometry`]), those there are.
-fn owned_handles(
-    handle: Handle,
-    depth: Handle,
-    rect_gs: &std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
-) -> Vec<Handle> {
-    let rect = rect_gs.get().copied().flatten().map(|(h, _)| h);
-    [Some(handle), Some(depth), rect].into_iter().flatten().filter(|&h| h != 0).collect()
 }
 
 /// Pipelines made: compute, vertex, mesh, geometry.
@@ -885,6 +928,7 @@ impl MetalPipeline {
                     writes_buf_uavs,
                     writes_title_memory,
                     handle: p.handle,
+                    render: None,
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
@@ -894,8 +938,6 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                    rect_gs_src: std::sync::Mutex::new(None),
-                    rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -989,6 +1031,7 @@ impl MetalPipeline {
                 writes_title_memory = true;
             }
         }
+        let render = Arc::new(SharedRender::new(pipeline.handle, pipeline.threads, rect_gs_src));
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -997,8 +1040,9 @@ impl MetalPipeline {
             reads_typed_buffer,
             writes_buf_uavs,
             writes_title_memory,
-            handle: pipeline.handle,
-            threads: pipeline.threads,
+            handle: render.handle,
+            threads: render.threads,
+            render: Some(render),
             depth,
             // UAV writes (atomics, counters) are not scene geometry.
             raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
@@ -1008,8 +1052,6 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
-            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
-            rect_gs: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -1307,17 +1349,30 @@ mod tests {
         assert_eq!(key_of(&g), off);
     }
 
-    /// The render pipeline a rectangle list is drawn with, made on its
-    /// first such draw, is released with the pipeline too.
+    /// A render pipeline owns the one a rectangle list is drawn with, made
+    /// on its first such draw: they are released together.
     #[test]
-    fn a_pipeline_owns_its_lazy_rectangle_pipeline() {
-        let rect_gs = std::sync::OnceLock::new();
-        assert_eq!(owned_handles(7, 9, &rect_gs), [7, 9], "not made yet");
-        let _ = rect_gs.set(None);
-        assert_eq!(owned_handles(7, 0, &rect_gs), [7], "none could be made");
-        let rect_gs = std::sync::OnceLock::new();
-        let _ = rect_gs.set(Some((11, [1, 2, 3])));
-        assert_eq!(owned_handles(7, 9, &rect_gs), [7, 9, 11]);
+    fn a_render_pipeline_owns_its_lazy_rectangle_pipeline() {
+        let r = SharedRender::new(7, [0; 3], None);
+        assert_eq!(r.owned(), [7], "not made yet");
+        let _ = r.rect_gs.set(None);
+        assert_eq!(r.owned(), [7], "none could be made");
+        // Made-up handles: never released.
+        std::mem::forget(r);
+        let r = SharedRender::new(7, [0; 3], None);
+        let _ = r.rect_gs.set(Some((11, [1, 2, 3])));
+        assert_eq!(r.owned(), [7, 11]);
+        std::mem::forget(r);
+    }
+
+    /// Title pipelines that hold one render pipeline keep it alive.
+    #[test]
+    fn a_render_pipeline_lives_while_a_title_pipeline_holds_it() {
+        let r = Arc::new(SharedRender::new(0, [4, 2, 1], None));
+        let held = r.clone();
+        drop(r);
+        assert_eq!(held.threads, [4, 2, 1]);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]
