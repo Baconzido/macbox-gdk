@@ -271,14 +271,13 @@ impl MetalPipeline {
     /// (e.g., offline prebuild).
     pub(crate) fn release_now(mut self) {
         if let Some(m) = crate::metal::metal_if_loaded() {
-            for h in [self.handle, self.depth] {
-                if h != 0 {
-                    m.release(h);
-                }
+            for h in owned_handles(self.handle, self.depth, &self.rect_gs) {
+                m.release(h);
             }
         }
         self.handle = 0;
         self.depth = 0;
+        self.rect_gs = std::sync::OnceLock::new();
     }
 
     /// Returns the Metal handle and geometry sizes for drawing this pipeline
@@ -390,12 +389,22 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
-            if h != 0 {
-                crate::metal::memory::bury(h);
-            }
+        for h in owned_handles(self.handle, self.depth, &self.rect_gs) {
+            crate::metal::memory::bury(h);
         }
     }
+}
+
+/// The Metal objects a pipeline owns: its pipeline, its depth-stencil
+/// state and the rectangle-list render pipeline made on its first such
+/// draw ([`MetalPipeline::rect_geometry`]), those there are.
+fn owned_handles(
+    handle: Handle,
+    depth: Handle,
+    rect_gs: &std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+) -> Vec<Handle> {
+    let rect = rect_gs.get().copied().flatten().map(|(h, _)| h);
+    [Some(handle), Some(depth), rect].into_iter().flatten().filter(|&h| h != 0).collect()
 }
 
 /// Pipelines made: compute, vertex, mesh, geometry.
@@ -1134,6 +1143,19 @@ mod tests {
         assert_eq!(slots, 1);
         assert_eq!(inputs[0].offset, 0);
         assert_eq!(inputs[1].offset, 4);
+    }
+
+    /// The render pipeline a rectangle list is drawn with, made on its
+    /// first such draw, is released with the pipeline too.
+    #[test]
+    fn a_pipeline_owns_its_lazy_rectangle_pipeline() {
+        let rect_gs = std::sync::OnceLock::new();
+        assert_eq!(owned_handles(7, 9, &rect_gs), [7, 9], "not made yet");
+        let _ = rect_gs.set(None);
+        assert_eq!(owned_handles(7, 0, &rect_gs), [7], "none could be made");
+        let rect_gs = std::sync::OnceLock::new();
+        let _ = rect_gs.set(Some((11, [1, 2, 3])));
+        assert_eq!(owned_handles(7, 9, &rect_gs), [7, 9, 11]);
     }
 
     #[test]
