@@ -3766,13 +3766,13 @@ static void fgp_note(int kind, double t, double req_hold_s)
                 rep_hold_n ? rep_hold_sum / (double)rep_hold_n * 1000.0 : 0.0,
                 rep_hold_n ? rep_bias_sum / (double)rep_hold_n * 1000.0 : 0.0);
 #undef FGP_TR
-        fg_idle_note(rep_dt, rep_shown[1]);
+        if (mfx_fg_enabled) fg_idle_note(rep_dt, rep_shown[1]);
     }
 }
 
 static void fgp_watch(id<CAMetalDrawable> d, int kind, double req_hold_s)
 {
-    if (!d || !mfx_fg_enabled) return;
+    if (!d || (!mfx_fg_enabled && stats_enabled() <= 0)) return;
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
         fgp_note(kind, shown.presentedTime, req_hold_s);
     }];
