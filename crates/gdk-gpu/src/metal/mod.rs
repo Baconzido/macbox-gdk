@@ -359,7 +359,6 @@ fn render_args(
 /// gets for it ([`render_args`]), the programs by their bytes. Equal keys
 /// make equal `MTLRenderPipelineState`s; what Metal sets per draw (depth
 /// and stencil, cull, winding, fill, depth bias and clip) is not in them.
-#[cfg_attr(not(test), expect(dead_code, reason = "shared render pipelines use it next"))]
 pub(crate) fn render_key(
     first: Program<'_>,
     fragment: Option<&[u8]>,
@@ -1145,6 +1144,7 @@ impl Metal {
                 clean_plan_skips,
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
+                shared = ?crate::pipeline::metal::shared(),
                 refused = ?crate::pipeline::metal::refused(),
                 archive_hits = archive.hits,
                 archive_misses = archive.misses,

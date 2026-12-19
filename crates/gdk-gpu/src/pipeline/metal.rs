@@ -332,6 +332,131 @@ impl SharedRender {
     }
 }
 
+impl SharedRender {
+    /// Its pipeline's handle.
+    #[cfg(all(test, macbox_dxc_metal))]
+    pub(crate) fn handle(&self) -> Handle {
+        self.handle
+    }
+}
+
+/// `MACBOX_METAL_SHARED_PSO=1`: title pipelines whose render pipelines
+/// would be made of the same arguments ([`crate::metal::render_key`]) share
+/// one; each keeps its own depth-stencil state and per-draw state. Off by
+/// default. Nothing kept on disk depends on it.
+fn shared_pso() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METAL_SHARED_PSO").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_METAL_SHARED_PSO=1: title pipelines that differ only in per-draw state share a render pipeline");
+        }
+        on
+    })
+}
+
+/// Render pipelines shared ([`shared_pso`]): vertex, mesh, geometry.
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Render pipelines a title pipeline took from another instead of making
+/// one: vertex, mesh, geometry.
+pub(crate) fn shared() -> [u64; 3] {
+    SHARED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// The render pipelines title pipelines hold, by render key.
+static RENDERS: std::sync::LazyLock<Shared<SharedRender>> = std::sync::LazyLock::new(Shared::default);
+
+/// A render pipeline for `program` and `fragment` with `targets` and
+/// `inputs`: with `share`, one a title pipeline already holds for the same
+/// arguments (and whether it was), else a new one.
+pub(crate) fn render_shared(
+    m: &crate::metal::Metal,
+    share: bool,
+    program: Program<'_>,
+    fragment: Option<&[u8]>,
+    targets: &RenderTargets,
+    inputs: &[VertexInput],
+    rect_gs_src: Option<Box<RectGsSource>>,
+) -> Result<(Arc<SharedRender>, bool), String> {
+    let make = || {
+        let p = m.render_pipeline(program, fragment, targets, inputs)?;
+        Ok(Arc::new(SharedRender::new(p.handle, p.threads, rect_gs_src)))
+    };
+    if !share {
+        return make().map(|r| (r, false));
+    }
+    RENDERS.get_or_make(crate::metal::render_key(program, fragment, targets, inputs), make)
+}
+
+/// Values made once per key and shared while anything holds them: a slot
+/// per key, locked while its value is made, so that workers asking for one
+/// key at once make it once; the map is locked only to find a slot.
+pub(crate) struct Shared<T> {
+    slots: std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<Slot<T>>>>,
+    /// Slots kept past which [`Shared::prune`] runs again.
+    prune_at: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct Slot<T> {
+    made: std::sync::Mutex<std::sync::Weak<T>>,
+}
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Shared { slots: std::sync::Mutex::default(), prune_at: std::sync::atomic::AtomicUsize::new(1024) }
+    }
+}
+
+impl<T> Shared<T> {
+    /// `key`'s value while something holds it (`true`), else `make`'s (not
+    /// kept when it fails).
+    pub(crate) fn get_or_make(
+        &self,
+        key: [u8; 32],
+        make: impl FnOnce() -> Result<Arc<T>, String>,
+    ) -> Result<(Arc<T>, bool), String> {
+        let slot = self.slot(key);
+        let mut made = slot.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = made.upgrade() {
+            return Ok((v, true));
+        }
+        let v = make()?;
+        *made = Arc::downgrade(&v);
+        Ok((v, false))
+    }
+
+    /// `key`'s slot, made if there is none. Prunes first once the slots
+    /// pass a size (twice what the last pruning left, at least 1024).
+    fn slot(&self, key: [u8; 32]) -> Arc<Slot<T>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= self.prune_at.load(Ordering::Relaxed) {
+            Self::prune_locked(&mut slots);
+            self.prune_at.store((slots.len() * 2).max(1024), Ordering::Relaxed);
+        }
+        slots.entry(key).or_insert_with(|| Arc::new(Slot { made: std::sync::Mutex::new(std::sync::Weak::new()) })).clone()
+    }
+
+    /// Drops the slots nothing holds: none a worker has taken (it holds an
+    /// `Arc` of it, taken under this lock) and none whose value lives.
+    #[cfg(test)]
+    fn prune(&self) {
+        Self::prune_locked(&mut self.slots.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn prune_locked(slots: &mut std::collections::HashMap<[u8; 32], Arc<Slot<T>>>) {
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot.made.try_lock().map_or(true, |made| made.strong_count() > 0)
+        });
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+}
+
 impl Drop for SharedRender {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
@@ -342,7 +467,7 @@ impl Drop for SharedRender {
     }
 }
 
-struct RectGsSource {
+pub(crate) struct RectGsSource {
     vs_dxil: Vec<u8>,
     vs_container: Vec<u8>,
     ps_container: Option<Vec<u8>>,
@@ -989,13 +1114,6 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
-                return refuse(2, "render pipeline", shaders);
-            }
-        };
         let rect_gs_src = if !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
@@ -1010,6 +1128,19 @@ impl MetalPipeline {
             }))
         } else {
             None
+        };
+        let kind = if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 };
+        let render = match render_shared(m, shared_pso(), first, fragment, &targets, &inputs, rect_gs_src) {
+            Ok((render, shared)) => {
+                if shared {
+                    SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
+                }
+                render
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                return refuse(2, "render pipeline", shaders);
+            }
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
@@ -1031,8 +1162,8 @@ impl MetalPipeline {
                 writes_title_memory = true;
             }
         }
-        let render = Arc::new(SharedRender::new(pipeline.handle, pipeline.threads, rect_gs_src));
-        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+        let threads = render.threads;
+        Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             writes_tex_uavs,
@@ -1041,14 +1172,14 @@ impl MetalPipeline {
             writes_buf_uavs,
             writes_title_memory,
             handle: render.handle,
-            threads: render.threads,
+            threads,
             render: Some(render),
             depth,
             // UAV writes (atomics, counters) are not scene geometry.
             raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
             layout,
             stages,
-            geometry: geometry.map(|_| pipeline.threads),
+            geometry: geometry.map(|_| threads),
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -1373,6 +1504,75 @@ mod tests {
         drop(r);
         assert_eq!(held.threads, [4, 2, 1]);
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    /// One key, one making: later asks get what the first made while
+    /// anything holds it; a failure is not kept.
+    #[test]
+    fn a_key_is_made_once_while_held() {
+        let cache = Shared::<u32>::default();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let make = |v: u32| {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(v))
+        };
+        let (a, hit) = cache.get_or_make([1; 32], || make(10)).unwrap();
+        assert!(!hit);
+        let (b, hit) = cache.get_or_make([1; 32], || make(20)).unwrap();
+        assert!(hit && Arc::ptr_eq(&a, &b) && *b == 10);
+        let (c, _) = cache.get_or_make([2; 32], || make(30)).unwrap();
+        assert_eq!(*c, 30, "another key");
+        drop((a, b));
+        let (d, hit) = cache.get_or_make([1; 32], || make(40)).unwrap();
+        assert!(!hit && *d == 40, "made again once nothing held it");
+        assert!(cache.get_or_make([3; 32], || Err("refused".to_owned())).is_err());
+        let (e, hit) = cache.get_or_make([3; 32], || make(50)).unwrap();
+        assert!(!hit && *e == 50, "a failure is not kept");
+        assert_eq!(made.load(Ordering::Relaxed), 4);
+    }
+
+    /// Two workers asking for one key at once: one makes it, the other
+    /// waits and gets it.
+    #[test]
+    fn workers_asking_for_one_key_at_once_make_it_once() {
+        let cache = Arc::new(Shared::<u32>::default());
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, made) = (cache.clone(), made.clone());
+                std::thread::spawn(move || {
+                    cache
+                        .get_or_make([9; 32], || {
+                            made.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Ok(Arc::new(7))
+                        })
+                        .unwrap()
+                        .0
+                })
+            })
+            .collect();
+        let got: Vec<Arc<u32>> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert!(got.iter().all(|g| Arc::ptr_eq(g, &got[0])));
+    }
+
+    /// Pruning drops the keys nothing holds, never one a worker is making.
+    #[test]
+    fn pruning_keeps_a_key_being_made() {
+        let cache = Shared::<u32>::default();
+        let kept = cache.get_or_make([1; 32], || Ok(Arc::new(1))).unwrap().0;
+        drop(cache.get_or_make([2; 32], || Ok(Arc::new(2))).unwrap());
+        // A worker between taking key 3's slot and storing what it made.
+        let slot = cache.slot([3; 32]);
+        let making = slot.made.lock().unwrap();
+        cache.prune();
+        assert_eq!(cache.keys(), 2, "key 1 is held and key 3 is being made; key 2 is gone");
+        drop(making);
+        drop(slot);
+        drop(kept);
+        cache.prune();
+        assert_eq!(cache.keys(), 0);
     }
 
     #[test]
