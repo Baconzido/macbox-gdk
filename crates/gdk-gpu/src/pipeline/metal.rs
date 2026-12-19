@@ -231,6 +231,10 @@ pub(crate) struct MetalPipeline {
     /// A render pipeline as the bridge made it, with its lazy
     /// rectangle-list variant; `None` for compute.
     render: Option<Arc<SharedRender>>,
+    /// diagnostics: its render pipeline's line in `MACBOX_PIPELINE_LOG`
+    /// ([`render_log`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) render_log: Option<String>,
     /// A compute program's or a mesh program's thread-group size.
     pub(crate) threads: [u64; 3],
     /// The depth-stencil state (0: none, for compute).
@@ -1054,6 +1058,8 @@ impl MetalPipeline {
                     writes_title_memory,
                     handle: p.handle,
                     render: None,
+                    #[cfg(feature = "diagnostics")]
+                    render_log: None,
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
@@ -1130,12 +1136,12 @@ impl MetalPipeline {
             None
         };
         let kind = if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 };
-        let render = match render_shared(m, shared_pso(), first, fragment, &targets, &inputs, rect_gs_src) {
+        let (render, shared) = match render_shared(m, shared_pso(), first, fragment, &targets, &inputs, rect_gs_src) {
             Ok((render, shared)) => {
                 if shared {
                     SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
                 }
-                render
+                (render, shared)
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
@@ -1163,6 +1169,9 @@ impl MetalPipeline {
             }
         }
         let threads = render.threads;
+        // Only the pipeline log says whether it was shared.
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shared;
         Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1174,6 +1183,8 @@ impl MetalPipeline {
             handle: render.handle,
             threads,
             render: Some(render),
+            #[cfg(feature = "diagnostics")]
+            render_log: Some(render_log(&crate::metal::render_key(first, fragment, &targets, &inputs), shared)),
             depth,
             // UAV writes (atomics, counters) are not scene geometry.
             raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
@@ -1185,6 +1196,15 @@ impl MetalPipeline {
             static_samplers,
         }))
     }
+}
+
+/// diagnostics: a render pipeline's line in `MACBOX_PIPELINE_LOG`: its
+/// render key ([`crate::metal::render_key`]) and whether another title
+/// pipeline had made it (`shared`) or this one did (`made`).
+#[cfg(feature = "diagnostics")]
+fn render_log(key: &[u8; 32], shared: bool) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}\t{}", if shared { "shared" } else { "made" })
 }
 
 /// A rectangle list without an input layout: drawn through the geometry
@@ -1573,6 +1593,16 @@ mod tests {
         drop(kept);
         cache.prune();
         assert_eq!(cache.keys(), 0);
+    }
+
+    /// diagnostics: a render pipeline in `MACBOX_PIPELINE_LOG`, by its
+    /// render key and whether another title pipeline had made it.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_pipeline_log_names_a_render_pipeline_by_its_key() {
+        let key = [0xab; 32];
+        assert_eq!(render_log(&key, true), format!("{}\tshared", "ab".repeat(32)));
+        assert_eq!(render_log(&[0; 32], false), format!("{}\tmade", "00".repeat(32)));
     }
 
     #[test]
