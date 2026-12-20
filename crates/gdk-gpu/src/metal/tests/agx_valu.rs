@@ -945,3 +945,63 @@ fn agx_fast_valu_compares_read_denormals_as_zeros() {
         &[],
     );
 }
+
+/// The default float settings: `fast_fp` (`MACBOX_FAST_FP`, on by default
+/// on Metal) lets the converter treat float adds, subtracts and multiplies
+/// as fast math (`UnsafeAlgebra | NSZ | ARCP`, `emit::Options::fast_fp`),
+/// which by its design does not keep every result. Without it the other
+/// default settings (`fast_math`, `fast_flush`) are exact here; with it, an
+/// output modifier's multiply after a product is reassociated with it (the
+/// constant scales an operand first: a different rounding, a product that
+/// overflows or underflows another way, an infinity times a flushed zero).
+#[test]
+fn fast_fp_reassociates_a_scaled_product() {
+    check_with(
+        "fast_fp_reassociates_a_scaled_product",
+        &[
+            prog("v_mul_f32 x, y div:2", 2, &[V3::new(MUL, 5, [A, B, 0]).omod(3)]),
+            prog("v_mul_f32 x, y mul:4", 2, &[V3::new(MUL, 5, [A, B, 0]).omod(2)]),
+        ],
+        &[ANOTHER_VALUE, NAN_FOR_NUMBER],
+        default_settings(),
+        true,
+    );
+}
+
+/// The default float settings: under `fast_math` a minimum, maximum or
+/// median that only float arithmetic reads (`Lower::float_only_result`) is
+/// the host's own, unflushed (its readers read a denormal as the zero of
+/// its sign). The fix-up for two zeros of opposite signs must stay: the
+/// sign of a zero shows in a sum of zeros, a product, a minimum and a
+/// maximum. Checked strictly, with and without `fast_fp`.
+#[test]
+fn fast_math_extremes_read_by_arithmetic_keep_the_sign_of_a_zero() {
+    let then = |op: u32, first: V3, name: &'static str| prog(name, 3, &[first, V3::new(op, 5, [v(T1), C, 0])]);
+    let max = V3::new(MAX, T1, [A, B, 0]);
+    let min = V3::new(MIN, T1, [A, B, 0]);
+    check_with(
+        "fast_math_extremes_read_by_arithmetic_keep_the_sign_of_a_zero",
+        &[
+            then(ADD, max, "a maximum's sum"),
+            then(ADD, min, "a minimum's sum"),
+            then(SUB, max, "a maximum's difference"),
+            then(MUL, min, "a minimum's product"),
+            then(MAX, min, "a minimum's maximum"),
+            then(MIN, max, "a maximum's minimum"),
+            then(ADD, V3::new(MAX3, T1, [A, B, C]), "a three-way maximum's sum"),
+            then(ADD, V3::new(MIN3, T1, [A, B, C]), "a three-way minimum's sum"),
+            then(MUL, V3::new(MED3, T1, [A, B, C]), "a median's product"),
+            prog("a maximum's multiply-add", 3, &[max, V3::new(FMA, 5, [v(T1), C, A])]),
+        ],
+        &[],
+        default_settings(),
+        true,
+    );
+}
+
+/// The exact lowering, the default float settings without `fast_fp`, and
+/// with it.
+fn default_settings() -> [(&'static str, Options); 3] {
+    let [exact, (_, base), _] = settings();
+    [exact, ("no fast_fp", Options { fast_fp: false, ..base }), ("base", base)]
+}

@@ -305,6 +305,12 @@ impl Lower<'_> {
             .flatten()
     }
 
+    /// Whether `v` is a constant known as [`Self::known_bits`] knows it whose
+    /// exponent bits are not all 0: no zero and no denormal.
+    pub(super) fn known_number(&self, v: V) -> bool {
+        self.known_bits(v).is_some_and(|k| k & EXP != 0)
+    }
+
     /// Whether sources 0 and 1 of `inst` are one value: the same operand,
     /// the same modifiers, no DPP or SDWA, with [`Mac::fast_math`].
     pub(super) fn same_sources(&self, inst: &Inst) -> bool {
