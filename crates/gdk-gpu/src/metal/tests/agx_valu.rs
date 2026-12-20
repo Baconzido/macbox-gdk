@@ -9,11 +9,12 @@
 //! table of what differs from the exact results, by kind and by class of
 //! operand. It fails where the switch makes a result differ from the exact
 //! one that the default settings give exactly (what they already change is
-//! theirs, and printed apart). Two premises do not hold on Apple GPUs (the
-//! minimum and maximum, and the cube-map coordinates, pass denormals
-//! through; an output modifier keeps a -0 the console makes +0): those
-//! checks name the one way the switch's results differ, fail on any other,
-//! and fail too once that way no longer shows.
+//! theirs, and printed apart). A check may name a way its results are
+//! known to differ (`check`'s `known`): it then fails on any other, and once
+//! that way no longer shows. On Apple GPUs the minimum and maximum, and the
+//! cube-map coordinates, pass a denormal they pick through unflushed, and
+//! an output modifier keeps a -0 the console makes +0: the switch flushes
+//! and fixes those, and the checks are strict.
 //!
 //! Results are compared bit for bit, but for NaNs: of two NaNs the payload
 //! is the host's choice in every lowering (`lower::fast_math`'s notes), so
@@ -489,9 +490,9 @@ fn kind(got: u32, want: u32) -> &'static str {
     } else if nan(got) && nan(want) {
         "NaN payload"
     } else if nan(got) != nan(want) {
-        "NaN where the console gives a number, or the reverse"
+        NAN_FOR_NUMBER
     } else {
-        "another value"
+        ANOTHER_VALUE
     }
 }
 
@@ -499,6 +500,8 @@ const NEG_ZERO: u32 = 0x8000_0000;
 /// The switch's known divergences, as [`kind`] names them.
 const DENORMAL_FOR_ZERO: &str = "a denormal where the console gives a zero";
 const MINUS_ZERO_FOR_PLUS: &str = "-0 where the console gives +0";
+const ANOTHER_VALUE: &str = "another value";
+const NAN_FOR_NUMBER: &str = "NaN where the console gives a number, or the reverse";
 
 /// Differences of `got` from `want` over `inputs`, by (dword, kind, operand
 /// classes), with the first input of each; NaN payloads are counted apart.
@@ -541,6 +544,14 @@ fn differences(
 /// (then the check should be made strict). Prints, for each program, how
 /// each setting differs from the exact one.
 fn check(test: &str, progs: &[Prog], known: &[&str]) {
+    check_with(test, progs, known, settings(), false);
+}
+
+/// [`check`] with other `settings`: the exact lowering, a reference and the
+/// settings under test, which fail where they differ from the exact results
+/// that the reference gives exactly, other than in the `known` ways. With
+/// `reference_exact`, the reference fails where it is not exact.
+fn check_with(test: &str, progs: &[Prog], known: &[&str], settings: [(&'static str, Options); 3], reference_exact: bool) {
     let Some(m) = bridge(test) else { return };
     if std::env::var_os("MACBOX_MSC_LIB").is_none() {
         println!("SKIPPED {test}: MACBOX_MSC_LIB unset");
@@ -552,18 +563,18 @@ fn check(test: &str, progs: &[Prog], known: &[&str]) {
     for p in progs {
         let inputs = corpus(p.arity);
         lanes += inputs.len();
-        let [(_, exact), (_, base), (_, valu)] = settings();
+        let [(_, exact), (reference, base), (tested, valu)] = settings;
         let want = run(m, &p.body, exact, &inputs);
         let at_base = run(m, &p.body, base, &inputs);
         let at_valu = run(m, &p.body, valu, &inputs);
         for (label, got, only) in [
-            ("base", &at_base, None),
-            ("valu", &at_valu, Some(&at_base[..])),
+            (reference, &at_base, None),
+            (tested, &at_valu, Some(&at_base[..])),
         ] {
             let (table, payloads) = differences(p.arity, &inputs, got, &want, only);
             let total: usize = table.values().map(|e| e.0).sum();
             let scope = if only.is_some() {
-                " where base is exact"
+                &format!(" where {reference} is exact")[..]
             } else {
                 ""
             };
@@ -584,6 +595,8 @@ fn check(test: &str, progs: &[Prog], known: &[&str]) {
                     } else {
                         failures.push(format!("{}: {n} {k} [{classes}]", p.name));
                     }
+                } else if reference_exact {
+                    failures.push(format!("{} with {reference}: {n} {k} [{classes}]", p.name));
                 }
             }
         }
@@ -594,7 +607,7 @@ fn check(test: &str, progs: &[Prog], known: &[&str]) {
     );
     assert!(
         failures.is_empty(),
-        "with agx_fast_valu, results not the exact lowering's: {failures:#?}"
+        "results not the exact lowering's: {failures:#?}"
     );
     for k in known {
         assert!(
@@ -667,15 +680,14 @@ fn agx_fast_valu_arithmetic_reads_and_gives_denormals_as_zeros() {
     );
 }
 
-/// Premise: the host's minimum and maximum of operands left unflushed give
-/// the console's results (denormals read as zeros, -0 below +0), with no
-/// flush after. On Apple GPUs they do not flush: a denormal operand they
-/// pick comes out as it is, where the console gives a zero (of its sign).
-/// Any other difference fails.
+/// Premise: the host's minimum and maximum leave a denormal operand they
+/// pick as it is (Apple GPUs do not flush it), so the switch flushes what
+/// they give, as the default settings do; the median and the shortcuts
+/// (the same operand twice, a constant) too. Checked strictly.
 #[test]
-fn agx_fast_valu_minimum_and_maximum_pass_denormals_through() {
+fn agx_fast_valu_minimum_and_maximum_flush_what_they_pick() {
     check(
-        "agx_fast_valu_minimum_and_maximum_pass_denormals_through",
+        "agx_fast_valu_minimum_and_maximum_flush_what_they_pick",
         &[
             one("v_min_f32", MIN, 2),
             one("v_max_f32", MAX, 2),
@@ -725,7 +737,7 @@ fn agx_fast_valu_minimum_and_maximum_pass_denormals_through() {
                 &[V3::new(MAX, T1, [A, B, 0]), V3::new(ADD, 5, [v(T1), C, 0])],
             ),
         ],
-        &[DENORMAL_FOR_ZERO],
+        &[],
     );
 }
 
@@ -761,31 +773,29 @@ fn agx_fast_valu_roundings_and_conversions_read_denormals_as_zeros() {
     );
 }
 
-/// Premise, as for the minimum and maximum: the cube-map face coordinates
-/// pick a coordinate (and negate it) as it is, so with the switch, which
-/// leaves the coordinates unflushed, a denormal coordinate comes out as it
-/// is where the console gives a zero of its sign. Any other difference
-/// fails.
+/// As for the minimum and maximum: the cube-map face coordinates pick a
+/// coordinate (and negate it) as it is, so the switch flushes what they
+/// give. Checked strictly.
 #[test]
-fn agx_fast_valu_cube_coordinates_pass_denormals_through() {
+fn agx_fast_valu_cube_coordinates_flush_what_they_pick() {
     check(
-        "agx_fast_valu_cube_coordinates_pass_denormals_through",
+        "agx_fast_valu_cube_coordinates_flush_what_they_pick",
         &[
             one("v_cubesc_f32", CUBESC, 3),
             one("v_cubetc_f32", CUBETC, 3),
         ],
-        &[DENORMAL_FOR_ZERO],
+        &[],
     );
 }
 
-/// Premise: an output modifier's multiply needs no flush after it and no
-/// -0 made +0. The exact lowering gives +0 for a result that is a zero or
-/// a denormal (of either sign) after the modifier; with the switch a
-/// negative one comes out -0. Any other difference fails.
+/// An output modifier's multiply needs no flush after it (the host's
+/// multiply flushes), but the console gives +0 for a result that is a zero
+/// or a denormal of either sign after the modifier: the switch makes a -0
+/// +0 there as the default settings do. Checked strictly.
 #[test]
-fn agx_fast_valu_output_modifiers_keep_negative_zeros() {
+fn agx_fast_valu_output_modifiers_give_the_consoles_zeros() {
     check(
-        "agx_fast_valu_output_modifiers_keep_negative_zeros",
+        "agx_fast_valu_output_modifiers_give_the_consoles_zeros",
         &[
             prog(
                 "v_add_f32 x, 0 mul:2",
@@ -823,7 +833,7 @@ fn agx_fast_valu_output_modifiers_keep_negative_zeros() {
                 &[V3::new(MAX, 5, [A, B, 0]).omod(1)],
             ),
         ],
-        &[MINUS_ZERO_FOR_PLUS],
+        &[],
     );
 }
 
